@@ -1,0 +1,32 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "falcor2-prbvolpath-sm"
+version = "0.1.0"
+description = "Sample Matching for Joint Extinction Gradient Estimation in Differentiable Volume Rendering (Falcor2 / SlangPy)"
+readme = "README.md"
+license = "Apache-2.0"
+requires-python = ">=3.10"
+authors = [
+    { name = "Ruihan Yu" },
+]
+dependencies = [
+    "numpy>=1.26.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0",
+]
+torch = [
+    "torch>=2.2.0",
+]
+
+[tool.setuptools.packages.find]
+include = ["falcor2_volpath_sm*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-v"
