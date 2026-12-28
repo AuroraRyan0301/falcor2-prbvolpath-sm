@@ -14,6 +14,7 @@ def channel_gradient_sums(
     n_seeds: int,
     spp: int,
     reduce: Callable[[np.ndarray], np.ndarray] | None = None,
+    field: str = "sigma_t",
 ) -> np.ndarray:
     """Compute sum of voxel extinction gradients per channel for `n_seeds` seeds.
 
@@ -21,11 +22,12 @@ def channel_gradient_sums(
     loss = mean(img)  =>  dL/d(img[y, x, c]) = 1 / (H * W * 3).
 
     `reduce(grad)` maps one seed's gradient array (as returned by `read_grad(0)`) to the
-    vector of statistics to collect; the default is the per-channel sum.
+    vector of statistics to collect; the default is the per-channel sum. `field="albedo"`
+    collects the albedo gradient instead of the extinction gradient.
     """
     h, w = int(vscene.camera.height), int(vscene.camera.width)
     dL_dimg = np.full((h, w, 3), 1.0 / float(h * w * 3), dtype=np.float32)
-    channels = vscene.volumes.volumes[0].channels
+    channels = vscene.volumes.volumes[0].channels if field == "sigma_t" else 3
 
     vals = []
     for s in range(n_seeds):
@@ -40,7 +42,7 @@ def channel_gradient_sums(
             is_orthographic=vscene.is_orthographic,
             zero_grad=True,
         )
-        grad = vscene.volumes.read_grad(0)
+        grad = vscene.volumes.read_grad(0, field)
         assert np.isfinite(grad).all(), "non-finite gradients encountered"
         if reduce is None:
             vals.append(grad.reshape(-1, channels).sum(axis=0))

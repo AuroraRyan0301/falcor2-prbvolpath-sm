@@ -219,7 +219,7 @@ def test_a_pack_media_layout() -> None:
     vols = [dense, mixed, homog, single]
     packed = pack_media(vols)
 
-    descs = [_VOLUME_DESC_STRUCT.unpack_from(packed.desc_bytes, 96 * i) for i in range(len(vols))]
+    descs = [_VOLUME_DESC_STRUCT.unpack_from(packed.desc_bytes, _VOLUME_DESC_STRUCT.size * i) for i in range(len(vols))]
     assert [d[3] for d in descs] == [
         MEDIUM_TYPE_HETEROGENEOUS,
         MEDIUM_TYPE_ADAPTIVE,

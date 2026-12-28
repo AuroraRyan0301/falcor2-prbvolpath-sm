@@ -107,6 +107,62 @@ def accumulate_points(
     return volumes.read_grad(volume_index)
 
 
+def eval_albedo_points(volumes, volume_index: int, points: np.ndarray) -> np.ndarray:
+    """GPU albedo field (`debug_eval_albedo_points`) of a volume at world points -> (n, 3)."""
+    pts = np.asarray(points, dtype=np.float32).reshape(-1, 3)
+    n = int(pts.shape[0])
+    if n == 0:
+        return np.zeros((0, 3), dtype=np.float32)
+    device = volumes.device
+    module = get_media_tools_module(device)
+    out = _rw_buffer(device, n, 16)
+    module.debug_eval_albedo_points.dispatch(
+        thread_count=spy.uint3(n, 1, 1),
+        media=volumes.media_binding(),
+        volume_index=int(volume_index),
+        positions=_float4_buffer(device, pts),
+        albedo_out=out,
+        count=n,
+    )
+    return out.to_numpy().view(np.float32).reshape(n, 4)[:, :3].copy()
+
+
+def accumulate_points_full(
+    volumes,
+    volume_index: int,
+    points: np.ndarray,
+    d_sigma_t: np.ndarray,
+    d_sigma_s: np.ndarray,
+    zero_grad: bool = True,
+) -> tuple[np.ndarray, np.ndarray | None]:
+    """GPU `medium_accumulate_grad(media, vol, p_i, d_sigma_t_i, d_sigma_s_i)` for every point
+    (`debug_accumulate_points_full`) -> (extinction gradient, albedo gradient or None) as from
+    `read_grad(volume_index, field)`."""
+    pts = np.asarray(points, dtype=np.float32).reshape(-1, 3)
+    dst = np.asarray(d_sigma_t, dtype=np.float32).reshape(-1, 3)
+    dss = np.asarray(d_sigma_s, dtype=np.float32).reshape(-1, 3)
+    if dst.shape[0] != pts.shape[0] or dss.shape[0] != pts.shape[0]:
+        raise ValueError("points, d_sigma_t and d_sigma_s must have the same length")
+    if zero_grad:
+        volumes.zero_grad()
+    n = int(pts.shape[0])
+    if n > 0:
+        device = volumes.device
+        module = get_media_tools_module(device)
+        module.debug_accumulate_points_full.dispatch(
+            thread_count=spy.uint3(n, 1, 1),
+            media=volumes.media_binding(),
+            volume_index=int(volume_index),
+            positions=_float4_buffer(device, pts),
+            d_sigma_t=_float4_buffer(device, dst),
+            d_sigma_s=_float4_buffer(device, dss),
+            count=n,
+        )
+    vol = volumes.volumes[volume_index]
+    g_alb = volumes.read_grad(volume_index, "albedo") if vol.has_albedo_grid else None
+    return volumes.read_grad(volume_index), g_alb
+
+
 def trace_segments(
     volumes,
     volume_index: int,

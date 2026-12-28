@@ -124,9 +124,16 @@ class PRBVolpathSMIntegrator:
         """Create standard differential delta-tracking `prbvolpath` baseline."""
         return cls(device, max_depth=max_depth, mode="prb", **kwargs)
 
-    def _prepare_kernels(self, scene: f2.Scene, has_adaptive: bool) -> bool:
+    def _prepare_kernels(self, scene: f2.Scene, has_adaptive: bool, has_albedo: bool = False) -> bool:
         """(Re)build the kernels for `scene`; `has_adaptive` sets the HAS_ADAPTIVE_MEDIA link-time
-        constant (False compiles all adaptive-medium code out, as dense-only scenes need)."""
+        constant (False compiles all adaptive-medium code out, as dense-only scenes need),
+        `has_albedo` sets HAS_ALBEDO_GRIDS (False compiles the albedo-grid code out, keeping the
+        constant-albedo path identical to earlier versions). HAS_DENSE_MAJORANT_GRIDS comes from
+        `self._has_dense_majorant_grid`, set by render / render_backward from the bundle (False
+        compiles the dense majorant-cell traversal out; a dense volume with majorant_cell_factor > 0
+        would then fall back to its global majorant). It is an attribute rather than an argument so
+        the signature stays as before."""
+        has_dense_majorant_grid = bool(getattr(self, "_has_dense_majorant_grid", True))
         self._light_sampler.update(scene)
         has_geom = self._has_scene_geometry(scene)
         module, requirements = self._scene_shader.prepare(scene, self._base_module)
@@ -137,6 +144,8 @@ class PRBVolpathSMIntegrator:
             requirements,
             has_geom,
             bool(has_adaptive),
+            bool(has_albedo),
+            bool(has_dense_majorant_grid),
         )
         if cache_key == self._kernel_cache_key:
             return has_geom
@@ -148,6 +157,8 @@ class PRBVolpathSMIntegrator:
         constants = {
             "HAS_SCENE_GEOMETRY": bool(has_geom),
             "HAS_ADAPTIVE_MEDIA": bool(has_adaptive),
+            "HAS_ALBEDO_GRIDS": bool(has_albedo),
+            "HAS_DENSE_MAJORANT_GRIDS": bool(has_dense_majorant_grid),
         }
         type_conformances = list(requirements.type_conformances)
         if not any(tc.interface_name == "IMaterial" for tc in type_conformances):
@@ -268,7 +279,8 @@ class PRBVolpathSMIntegrator:
         if w < 1 or h < 1 or spp < 1:
             raise ValueError("width, height, and spp must be positive")
 
-        has_geom = self._prepare_kernels(scene, volumes.has_adaptive)
+        self._has_dense_majorant_grid = volumes.has_dense_majorant_grid
+        has_geom = self._prepare_kernels(scene, volumes.has_adaptive, volumes.has_albedo_grid)
         cam_uniforms = camera.calc_uniforms(w, h)
 
         num_pixels = w * h
@@ -361,7 +373,8 @@ class PRBVolpathSMIntegrator:
         else:
             raise ValueError(f"Expected image_grad shape ({h}, {w}, 3|4), got {grad_np.shape}")
 
-        has_geom = self._prepare_kernels(scene, volumes.has_adaptive)
+        self._has_dense_majorant_grid = volumes.has_dense_majorant_grid
+        has_geom = self._prepare_kernels(scene, volumes.has_adaptive, volumes.has_albedo_grid)
         cam_uniforms = camera.calc_uniforms(w, h)
 
         if zero_grad:

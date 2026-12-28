@@ -314,8 +314,11 @@ WalkResult sample_real_interaction(
 
         float t_col = t_acc + dt;
         float3 p_col = ray.origin + t_col * ray.dir;
-        float3 st = medium_eval_sigma_t(media, vol, p_col);
-        float3 ss = vol.albedo * st;
+        // sigma_s = albedo(p) * sigma_t(p) at the same point (albedo grids share the lookup).
+        float3 st;
+        float3 albedo;
+        medium_eval_sigma_t_albedo(media, vol, p_col, st, albedo);
+        float3 ss = albedo * st;
         float3 sn = max(float3(kappa) - st, float3(0.0));
 
         float real_prob = clamp((st.x + st.y + st.z) / (3.0 * kappa), 0.0, 1.0);
@@ -1794,8 +1797,10 @@ public void adjoint_replay_prb(
                     weight *= (1.0 / kappa);
                     float t_col = t_acc + dt;
                     float3 p_col = ray.origin + t_col * ray.dir;
-                    float3 st = medium_eval_sigma_t(media, vol, p_col);
-                    float3 ss = vol.albedo * st;
+                    float3 st;
+                    float3 albedo;
+                    medium_eval_sigma_t_albedo(media, vol, p_col, st, albedo);
+                    float3 ss = albedo * st;
                     float3 sn = max(float3(kappa) - st, float3(0.0));
 
                     float real_prob = clamp((st.x + st.y + st.z) / (3.0 * kappa), 0.0, 1.0);

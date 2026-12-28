@@ -50,6 +50,29 @@ def _as_dims3(val: int | Sequence[int]) -> tuple[int, int, int]:
     return t  # type: ignore[return-value]
 
 
+def _as_albedo_bricks(arr: np.ndarray, n_bricks: int) -> np.ndarray:
+    """Validate albedo bricks: (n_bricks, 8, 8, 8, 3) float32 (1 channel broadcasts to RGB)."""
+    a = np.asarray(arr, dtype=np.float32)
+    if a.ndim == 4:
+        a = a[..., None]
+    if a.ndim != 5 or a.shape[1:4] != (BRICK_RES,) * 3 or a.shape[4] not in (1, 3):
+        raise ValueError(f"albedo_bricks must have shape (n, 8, 8, 8, 3), got {a.shape}")
+    if a.shape[0] != n_bricks:
+        raise ValueError(f"albedo_bricks has {a.shape[0]} bricks, sigma has {n_bricks}")
+    if a.shape[4] == 1:
+        a = np.repeat(a, 3, axis=4)
+    return np.ascontiguousarray(a, dtype=np.float32)
+
+
+def upsample_bricks(bricks: np.ndarray, size: int) -> np.ndarray:
+    """Clamp-trilinear field of each brick (n, 8, 8, 8, C) sampled at the cell centers of a
+    size^3 grid over the brick -> (n, size, size, size, C) float64 (step 5, unscaled)."""
+    W = _upsample_weights(size)
+    up = np.einsum("ia,nabcC->nibcC", W, bricks.astype(np.float64))
+    up = np.einsum("jb,nibcC->nijcC", W, up)
+    return np.einsum("kc,nijcC->nijkC", W, up)
+
+
 def _upsample_weights(size: int) -> np.ndarray:
     """(size, 8) matrix W with W[j, i] = weight of brick voxel i at the center of fine cell j
     when one brick spans `size` fine cells (one axis of step 5 of the field definition)."""
@@ -62,6 +85,16 @@ def _upsample_weights(size: int) -> np.ndarray:
     np.add.at(w, (np.arange(size), i0), 1.0 - f)
     np.add.at(w, (np.arange(size), i1), f)
     return w
+
+
+def _block_average(blocks: np.ndarray, f: int) -> np.ndarray:
+    """(n, 8f, 8f, 8f, C) -> (n, 8, 8, 8, C) float32 block average by f (float64 accumulation)."""
+    C = blocks.shape[-1]
+    return (
+        blocks.reshape(-1, BRICK_RES, f, BRICK_RES, f, BRICK_RES, f, C)
+        .mean(axis=(2, 4, 6), dtype=np.float64)
+        .astype(np.float32)
+    )
 
 
 def _trilinear_corners(l: np.ndarray):
@@ -110,6 +143,7 @@ class AdaptiveVolume:
     anisotropy: float = 0.0
     use_nee: bool = True
     majorant_scale: float = 1.05
+    albedo_bricks: np.ndarray | None = None
 
     def __post_init__(self) -> None:
         self.root_dims = _as_dims3(self.root_dims)
@@ -125,6 +159,8 @@ class AdaptiveVolume:
         if bricks.ndim != 5 or bricks.shape[1:4] != (BRICK_RES,) * 3 or bricks.shape[4] not in (1, 3):
             raise ValueError(f"bricks must have shape (n, 8, 8, 8[, 1|3]), got {bricks.shape}")
         self.bricks = np.ascontiguousarray(bricks)
+        if self.albedo_bricks is not None:
+            self.albedo_bricks = _as_albedo_bricks(self.albedo_bricks, self.bricks.shape[0])
 
         types = np.asarray(self.node_types)
         idx = np.asarray(self.node_indices)
@@ -192,6 +228,15 @@ class AdaptiveVolume:
         return int(self.bricks.size)
 
     @property
+    def has_albedo_grid(self) -> bool:
+        """True iff the volume carries RGB albedo bricks (one per sigma brick)."""
+        return self.albedo_bricks is not None
+
+    @property
+    def num_albedo_floats(self) -> int:
+        return int(self.albedo_bricks.size) if self.albedo_bricks is not None else 0
+
+    @property
     def node_depths(self) -> np.ndarray:
         """Depth of every node (roots are depth 0)."""
         return self._node_depths
@@ -216,6 +261,8 @@ class AdaptiveVolume:
         max_depth: int = 3,
         tol: float = 0.0,
         empty_eps: float = 0.0,
+        albedo_grid: np.ndarray | None = None,
+        albedo_tol: float = 0.0,
         **kwargs: Any,
     ) -> "AdaptiveVolume":
         """Build a tree from a dense grid of shape (Nx, Ny, Nz[, C]).
@@ -232,6 +279,11 @@ class AdaptiveVolume:
 
         Negative `tol` and `empty_eps` force a uniform tree: every node is refined down to depth k
         and none is empty (e.g. a constant initial grid for optimization on a full tree).
+
+        `albedo_grid` (Nx, Ny, Nz, 3) (same dims; 1 channel broadcasts) adds RGB albedo bricks built
+        like the sigma bricks (block average / dense block); a merged leaf must then also satisfy
+        max |albedo(candidate) - albedo(dense)| <= albedo_tol over the region's dense cell centers
+        (albedo is unscaled and unclamped). Albedo never affects emptiness.
 
         Remaining kwargs (aabb_min, aabb_max, albedo, scale, anisotropy, use_nee, majorant_scale)
         are passed to the constructor.
@@ -266,6 +318,17 @@ class AdaptiveVolume:
             raise ValueError(f"grid needs depth k={k} > max_depth={max_depth}")
 
         C = int(arr.shape[3])
+        alb = None
+        if albedo_grid is not None:
+            alb = np.asarray(albedo_grid, dtype=np.float32)
+            if alb.ndim == 3:
+                alb = alb[..., None]
+            if alb.ndim != 4 or alb.shape[:3] != arr.shape[:3] or alb.shape[3] not in (1, 3):
+                raise ValueError(f"albedo_grid must have shape {arr.shape[:3] + (3,)}, got {alb.shape}")
+            if alb.shape[3] == 1:
+                alb = np.repeat(alb, 3, axis=3)
+            alb = np.ascontiguousarray(alb)
+        albedo_tol = float(albedo_tol)
         s32 = np.float32(scale)
         tol = float(tol)
         empty_eps = float(empty_eps)
@@ -274,6 +337,7 @@ class AdaptiveVolume:
         types_levels: list[np.ndarray] = []
         idx_levels: list[np.ndarray] = []
         brick_chunks: list[np.ndarray] = []
+        albedo_chunks: list[np.ndarray] = []
         n_bricks = 0
         level_end = int(coords.shape[0])
 
@@ -282,38 +346,43 @@ class AdaptiveVolume:
             S = BRICK_RES * f
             nreg = R << d
             view = arr.reshape(int(nreg[0]), S, int(nreg[1]), S, int(nreg[2]), S, C)
+            aview = None if alb is None else alb.reshape(int(nreg[0]), S, int(nreg[1]), S, int(nreg[2]), S, 3)
             m = int(coords.shape[0])
             lvl_types = np.empty(m, dtype=np.uint8)
             lvl_bricks: list[np.ndarray] = []
-            W = _upsample_weights(S) if d < k else None
-            chunk = max(1, _FROM_DENSE_CHUNK_FLOATS // (S**3 * C))
+            lvl_albedo: list[np.ndarray] = []
+            chunk = max(1, _FROM_DENSE_CHUNK_FLOATS // (S**3 * (C + (0 if alb is None else 3))))
             for c0 in range(0, m, chunk):
                 cc = coords[c0 : c0 + chunk]
                 blocks = view[cc[:, 0], :, cc[:, 1], :, cc[:, 2], :, :]  # (mc, S, S, S, C)
                 sig_max = np.maximum(blocks.reshape(blocks.shape[0], -1).max(axis=1).astype(np.float64) * scale, 0.0)
                 empty = sig_max <= empty_eps
+                ablocks = None if aview is None else aview[cc[:, 0], :, cc[:, 1], :, cc[:, 2], :, :]
                 if d == k:
                     leaf = ~empty
                     cand = blocks
+                    acand = ablocks
                 else:
-                    cand = (
-                        blocks.reshape(-1, BRICK_RES, f, BRICK_RES, f, BRICK_RES, f, C)
-                        .mean(axis=(2, 4, 6), dtype=np.float64)
-                        .astype(np.float32)
-                    )
-                    up = np.einsum("ia,nabcC->nibcC", W, cand.astype(np.float64))
-                    up = np.einsum("jb,nibcC->nijcC", W, up)
-                    up = np.einsum("kc,nijcC->nijkC", W, up)
+                    cand = _block_average(blocks, f)
+                    up = upsample_bricks(cand, S)
                     sig_up = np.maximum(up * float(s32), 0.0)
                     sig_dense = np.maximum(blocks.astype(np.float64) * float(s32), 0.0)
                     err = np.abs(sig_up - sig_dense).reshape(blocks.shape[0], -1).max(axis=1)
                     leaf = (~empty) & (err <= tol + _FROM_DENSE_REL_SLACK * sig_max)
+                    acand = None
+                    if ablocks is not None:
+                        acand = _block_average(ablocks, f)
+                        aerr = np.abs(upsample_bricks(acand, S) - ablocks).reshape(blocks.shape[0], -1).max(axis=1)
+                        amax = np.abs(ablocks).reshape(blocks.shape[0], -1).max(axis=1)
+                        leaf &= aerr <= albedo_tol + _FROM_DENSE_REL_SLACK * amax
                 t = np.full(blocks.shape[0], NODE_INTERIOR, dtype=np.uint8)
                 t[empty] = NODE_EMPTY
                 t[leaf] = NODE_LEAF
                 lvl_types[c0 : c0 + chunk] = t
                 if leaf.any():
                     lvl_bricks.append(np.ascontiguousarray(cand[leaf], dtype=np.float32))
+                    if acand is not None:
+                        lvl_albedo.append(np.ascontiguousarray(acand[leaf], dtype=np.float32))
 
             lvl_idx = np.zeros(m, dtype=np.int64)
             leaf_pos = np.nonzero(lvl_types == NODE_LEAF)[0]
@@ -326,6 +395,7 @@ class AdaptiveVolume:
             types_levels.append(lvl_types)
             idx_levels.append(lvl_idx)
             brick_chunks.extend(lvl_bricks)
+            albedo_chunks.extend(lvl_albedo)
             coords = (2 * coords[int_pos][:, None, :] + OCTANT_OFFSETS[None, :, :]).reshape(-1, 3)
 
         assert coords.shape[0] == 0
@@ -334,12 +404,20 @@ class AdaptiveVolume:
             if brick_chunks
             else np.zeros((0, BRICK_RES, BRICK_RES, BRICK_RES, C), dtype=np.float32)
         )
+        albedo_bricks = None
+        if alb is not None:
+            albedo_bricks = (
+                np.concatenate(albedo_chunks, axis=0)
+                if albedo_chunks
+                else np.zeros((0, BRICK_RES, BRICK_RES, BRICK_RES, 3), dtype=np.float32)
+            )
         return cls(
             node_types=np.concatenate(types_levels),
             node_indices=np.concatenate(idx_levels),
             bricks=bricks,
             root_dims=tuple(int(x) for x in R),
             max_depth=max_depth,
+            albedo_bricks=albedo_bricks,
             **kwargs,
         )
 
@@ -371,6 +449,14 @@ class AdaptiveVolume:
             l[m] = (lm * np.float32(2.0) - o.astype(np.float32)).astype(np.float32)
         return node, l
 
+    def _interp_leaf(self, data: np.ndarray, node: np.ndarray, l: np.ndarray, leaf: np.ndarray) -> np.ndarray:
+        """Unscaled clamp-trilinear brick values (float32, data's channels) at the leaf points."""
+        b = self.node_indices[node[leaf]]
+        val = np.zeros((b.size, data.shape[4]), dtype=np.float32)
+        for ix, iy, iz, w in _trilinear_corners(l[leaf]):
+            val += w[:, None] * data[b, ix, iy, iz, :]
+        return val
+
     def eval_reference(self, points: np.ndarray) -> np.ndarray:
         """sigma_t (scaled, clamped at 0, RGB) at world points (..., 3) -> (n, 3) float32."""
         node, l = self.locate_reference(points)
@@ -379,12 +465,26 @@ class AdaptiveVolume:
         leaf = self.node_types[node] == NODE_LEAF
         if not leaf.any():
             return out
-        b = self.node_indices[node[leaf]]
-        val = np.zeros((b.size, self.channels), dtype=np.float32)
-        for ix, iy, iz, w in _trilinear_corners(l[leaf]):
-            val += w[:, None] * self.bricks[b, ix, iy, iz, :]
+        val = self._interp_leaf(self.bricks, node, l, leaf)
         val = np.maximum(val * np.float32(self.scale), np.float32(0.0))
         out[leaf] = val if self.channels == 3 else np.repeat(val, 3, axis=1)
+        return out
+
+    def eval_albedo_reference(self, points: np.ndarray) -> np.ndarray:
+        """Albedo (RGB, float32) at world points -> (n, 3).
+
+        With albedo bricks: the same descent and clamp-in-brick trilinear interpolation as sigma,
+        but no scale and no clamping; empty nodes return the constant `albedo`. Without albedo
+        bricks: the constant `albedo` everywhere.
+        """
+        node, l = self.locate_reference(points)
+        const = np.asarray(_to_float3(self.albedo), dtype=np.float32)
+        out = np.tile(const, (node.size, 1))
+        if self.albedo_bricks is None:
+            return out
+        leaf = self.node_types[node] == NODE_LEAF
+        if leaf.any():
+            out[leaf] = self._interp_leaf(self.albedo_bricks, node, l, leaf)
         return out
 
     def accumulate_reference(
@@ -393,24 +493,44 @@ class AdaptiveVolume:
         d_sigma_t: np.ndarray,
         d_sigma_s: np.ndarray | None = None,
     ) -> np.ndarray:
-        """Exact adjoint of `eval_reference` (step 6): gradient w.r.t. `bricks` (float64, same shape)."""
+        """Exact adjoint of `eval_reference` (step 6): gradient w.r.t. `bricks` (float64, same shape).
+
+        sigma_s = albedo(p) * sigma_t, so g = (d_sigma_t + albedo(p) * d_sigma_s) * scale, with the
+        albedo field of `eval_albedo_reference` (constant albedo without albedo bricks).
+        """
+        return self.accumulate_reference_full(points, d_sigma_t, d_sigma_s)[0]
+
+    def accumulate_reference_full(
+        self,
+        points: np.ndarray,
+        d_sigma_t: np.ndarray,
+        d_sigma_s: np.ndarray | None = None,
+    ) -> tuple[np.ndarray, np.ndarray | None]:
+        """Adjoint of sigma_t and sigma_s = albedo * sigma_t -> (grad wrt bricks, grad wrt albedo
+        bricks or None), both float64. g_albedo = sigma_t(p) * d_sigma_s per RGB channel, where
+        sigma_t(p) is the evaluated (scaled, clamped) extinction; no splat into empty nodes."""
         node, l = self.locate_reference(points)
         dst = np.asarray(d_sigma_t, dtype=np.float64).reshape(-1, 3)
         if dst.shape[0] != node.size:
             raise ValueError("points and d_sigma_t must have the same length")
-        g = dst
-        if d_sigma_s is not None:
-            dss = np.asarray(d_sigma_s, dtype=np.float64).reshape(-1, 3)
-            g = dst + np.asarray(_to_float3(self.albedo), dtype=np.float64) * dss
-        g = g * float(np.float32(self.scale))
+        dss = None if d_sigma_s is None else np.asarray(d_sigma_s, dtype=np.float64).reshape(-1, 3)
         C = self.channels
         grad = np.zeros((self.num_bricks * BRICK_VOXELS, C), dtype=np.float64)
+        agrad = None if self.albedo_bricks is None else np.zeros((self.num_bricks * BRICK_VOXELS, 3), dtype=np.float64)
         leaf = self.node_types[node] == NODE_LEAF
+
+        def _shape(g: np.ndarray, ch: int) -> np.ndarray:
+            return g.reshape(self.num_bricks, BRICK_RES, BRICK_RES, BRICK_RES, ch)
+
         if not leaf.any():
-            return grad.reshape(self.bricks.shape)
+            return _shape(grad, C), (None if agrad is None else _shape(agrad, 3))
+        g = dst[leaf]
+        if dss is not None:
+            alb = self.eval_albedo_reference(points)[leaf].astype(np.float64)
+            g = g + alb * dss[leaf]
+        g = g * float(np.float32(self.scale))
         b = self.node_indices[node[leaf]]
-        gl = g[leaf]
-        gc = gl.sum(axis=1, keepdims=True) if C == 1 else gl
+        gc = g.sum(axis=1, keepdims=True) if C == 1 else g
         flat_all, w_all = [], []
         for ix, iy, iz, w in _trilinear_corners(l[leaf]):
             flat_all.append(((b * BRICK_RES + ix) * BRICK_RES + iy) * BRICK_RES + iz)
@@ -420,7 +540,12 @@ class AdaptiveVolume:
         gc8 = np.tile(gc, (8, 1))
         for c in range(C):
             grad[:, c] += np.bincount(flat, weights=w * gc8[:, c], minlength=grad.shape[0])
-        return grad.reshape(self.bricks.shape)
+        if agrad is not None and dss is not None:
+            sig = self.eval_reference(points)[leaf].astype(np.float64)
+            ga8 = np.tile(sig * dss[leaf], (8, 1))
+            for c in range(3):
+                agrad[:, c] += np.bincount(flat, weights=w * ga8[:, c], minlength=agrad.shape[0])
+        return _shape(grad, C), (None if agrad is None else _shape(agrad, 3))
 
     def majorants_reference(self) -> np.ndarray:
         """Per-node majorants (float32): leaf = max(max(brick) * scale * majorant_scale, 0),
@@ -485,7 +610,9 @@ class AdaptiveVolume:
         per = {}
         for name, t in (("empty", NODE_EMPTY), ("leaf", NODE_LEAF), ("interior", NODE_INTERIOR)):
             per[name] = [int(np.count_nonzero((self.node_types == t) & (depths == d))) for d in range(n_levels)]
-        brick_bytes = int(self.bricks.size) * 4
+        n_sigma = int(self.bricks.size)
+        n_albedo = self.num_albedo_floats
+        brick_bytes = (n_sigma + n_albedo) * 4
         node_bytes = self.num_nodes * ADAPTIVE_NODE_BYTES
         return {
             "root_dims": tuple(self.root_dims),
@@ -501,7 +628,9 @@ class AdaptiveVolume:
             "empty_per_depth": per["empty"],
             "interior_per_depth": per["interior"],
             "n_bricks": self.num_bricks,
-            "n_params": int(self.bricks.size),
+            "n_params": n_sigma + n_albedo,
+            "n_sigma_params": n_sigma,
+            "n_albedo_params": n_albedo,
             "brick_bytes": brick_bytes,
             "node_bytes": node_bytes,
             "bytes": brick_bytes + node_bytes,
@@ -528,9 +657,10 @@ class AdaptiveVolume:
             out[:, 1] = np.asarray(majorants, dtype=np.float32).reshape(self.num_nodes).view(np.uint32)
         return out
 
-    def pack_desc(self, grid_offset: int, brick_offset: int = 0) -> bytes:
-        """96-byte `VolumeDesc`: grid_offset = absolute first root node, brick_offset = float
-        index of brick 0 in grid_data, majorant = global max node majorant (informational)."""
+    def pack_desc(self, grid_offset: int, brick_offset: int = 0, albedo_offset: int = 0) -> bytes:
+        """112-byte `VolumeDesc`: grid_offset = absolute first root node, brick_offset = float
+        index of brick 0 in grid_data, albedo_offset = float index of albedo brick 0 in
+        albedo_data (0 without albedo bricks), majorant = global max node majorant (informational)."""
         bmin = _to_float3(self.aabb_min)
         bmax = _to_float3(self.aabb_max)
         alb = _to_float3(self.albedo)
@@ -544,4 +674,5 @@ class AdaptiveVolume:
             alb[0], alb[1], alb[2], float(self.anisotropy),
             rx, ry, rz, self.channels,
             int(grid_offset), 1 if self.use_nee else 0, int(brick_offset), int(self.max_depth),
+            int(albedo_offset) if self.has_albedo_grid else 0, 1 if self.has_albedo_grid else 0, 0, 0,
         )
