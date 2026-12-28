@@ -124,7 +124,9 @@ class PRBVolpathSMIntegrator:
         """Create standard differential delta-tracking `prbvolpath` baseline."""
         return cls(device, max_depth=max_depth, mode="prb", **kwargs)
 
-    def _prepare_kernels(self, scene: f2.Scene) -> bool:
+    def _prepare_kernels(self, scene: f2.Scene, has_adaptive: bool) -> bool:
+        """(Re)build the kernels for `scene`; `has_adaptive` sets the HAS_ADAPTIVE_MEDIA link-time
+        constant (False compiles all adaptive-medium code out, as dense-only scenes need)."""
         self._light_sampler.update(scene)
         has_geom = self._has_scene_geometry(scene)
         module, requirements = self._scene_shader.prepare(scene, self._base_module)
@@ -134,6 +136,7 @@ class PRBVolpathSMIntegrator:
             self._light_sampler.shader_generation,
             requirements,
             has_geom,
+            bool(has_adaptive),
         )
         if cache_key == self._kernel_cache_key:
             return has_geom
@@ -142,7 +145,10 @@ class PRBVolpathSMIntegrator:
             self._light_sampler.shader_specialization_source
             + f"export struct LightSampler : ILightSampler = {self._light_sampler.slang_type_name};\n"
         )
-        constants = {"HAS_SCENE_GEOMETRY": bool(has_geom)}
+        constants = {
+            "HAS_SCENE_GEOMETRY": bool(has_geom),
+            "HAS_ADAPTIVE_MEDIA": bool(has_adaptive),
+        }
         type_conformances = list(requirements.type_conformances)
         if not any(tc.interface_name == "IMaterial" for tc in type_conformances):
             type_conformances.append(spy.TypeConformance("IMaterial", "InvalidMaterial", 0))
@@ -262,7 +268,7 @@ class PRBVolpathSMIntegrator:
         if w < 1 or h < 1 or spp < 1:
             raise ValueError("width, height, and spp must be positive")
 
-        has_geom = self._prepare_kernels(scene)
+        has_geom = self._prepare_kernels(scene, volumes.has_adaptive)
         cam_uniforms = camera.calc_uniforms(w, h)
 
         num_pixels = w * h
@@ -355,7 +361,7 @@ class PRBVolpathSMIntegrator:
         else:
             raise ValueError(f"Expected image_grad shape ({h}, {w}, 3|4), got {grad_np.shape}")
 
-        has_geom = self._prepare_kernels(scene)
+        has_geom = self._prepare_kernels(scene, volumes.has_adaptive)
         cam_uniforms = camera.calc_uniforms(w, h)
 
         if zero_grad:

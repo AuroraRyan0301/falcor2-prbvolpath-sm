@@ -31,6 +31,8 @@ from falcor2_volpath_sm import (
     make_procedural_cloud_grid,
 )
 
+from _grad_helpers import assert_gradients_agree, channel_gradient_sums
+
 
 SM_CONFIGS = [
     pytest.param({"mode": "sample_matching"}, id="prbvolpath_sm"),
@@ -60,53 +62,6 @@ def make_grid_thin() -> np.ndarray:
     thin = rng.uniform(size=grid.shape) < 0.5
     grid[thin] = rng.uniform(0.05, 0.1, size=int(thin.sum())).astype(np.float32)
     return grid
-
-
-def channel_gradient_sums(
-    integrator: PRBVolpathSMIntegrator,
-    vscene,
-    n_seeds: int,
-    spp: int,
-) -> np.ndarray:
-    """Compute sum of voxel extinction gradients per channel for `n_seeds` seeds.
-
-    Matches `channel_gradient_sums` in Mitsuba PR #1939:
-    loss = mean(img)  =>  dL/d(img[y, x, c]) = 1 / (H * W * 3).
-    """
-    h, w = int(vscene.camera.height), int(vscene.camera.width)
-    dL_dimg = np.full((h, w, 3), 1.0 / float(h * w * 3), dtype=np.float32)
-    channels = vscene.volumes.volumes[0].channels
-
-    vals = []
-    for s in range(n_seeds):
-        integrator.render_backward(
-            scene=vscene.scene,
-            camera=vscene.camera,
-            volumes=vscene.volumes,
-            image_grad=dL_dimg,
-            spp=spp,
-            seed=1000 + s,
-            alt_seed=20000 + s,
-            is_orthographic=vscene.is_orthographic,
-            zero_grad=True,
-        )
-        g = vscene.volumes.read_grad(0).reshape(-1, channels)
-        assert np.isfinite(g).all(), "non-finite gradients encountered"
-        vals.append(g.sum(axis=0))
-    return np.asarray(vals, dtype=np.float64)
-
-
-def assert_gradients_agree(v_ref: np.ndarray, v_sm: np.ndarray, label: str) -> None:
-    """Per channel, the two sample means must agree within 4 standard errors."""
-    n_seeds = v_ref.shape[0]
-    for c in range(v_ref.shape[1]):
-        m_ref = float(v_ref[:, c].mean())
-        m_sm = float(v_sm[:, c].mean())
-        se = float(((v_ref[:, c].var() + v_sm[:, c].var()) / n_seeds) ** 0.5)
-        assert abs(m_sm - m_ref) < 4.0 * se, (
-            f"gradient mismatch in channel {c}: sm={m_sm:.4e} ref={m_ref:.4e} "
-            f"se={se:.1e} ({label})"
-        )
 
 
 def test01_primal_matches_prbvolpath(device: spy.Device) -> None:

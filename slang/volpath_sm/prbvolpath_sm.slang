@@ -279,26 +279,33 @@ WalkResult sample_real_interaction(
     // majorant segment in place. (A nested segment/collision loop measured ~5-15% slower.)
     // The safety cap counts free-flight draws across segments; it prevents infinite loops in
     // degenerate configs while staying unbiased for all practical optical depths.
+    // The iterator is advanced at a single call site at the top of the loop (`need_segment`):
+    // next() is inlined, and with adaptive media compiled in a second call site cost ~5% (PRB).
+    // The random number sequence is the same as fetching the first segment before the loop.
     MajorantIterator maj_it = MajorantIterator(media, vol, ray.origin, ray.dir, 0.0, max_t);
     MajorantSegment seg;
-    if (!maj_it.next(seg))
-        return res;
-    float kappa = seg.kappa;
-    float t_acc = seg.t0;
-    float remaining = seg.t1 - seg.t0;
+    float kappa = 1.0;
+    float t_acc = 0.0;
+    float remaining = 0.0;
+    bool need_segment = true;
 
     for (uint iter = 0u; iter < 4096u; ++iter) {
-        float u_dist = next_float(sg);
-        float dt = -log(max(1.0 - u_dist, 1e-30)) / kappa;
-
-        if (dt >= remaining) {
-            // Passed the segment end: tr / tr_pdf = exp(-kappa * remaining) / exp(-kappa * remaining) = 1.0.
-            // Restart in the next segment (memoryless), or escape after the last one.
+        if (need_segment) {
+            // Escape after the last segment.
             if (!maj_it.next(seg))
                 break;
             kappa = seg.kappa;
             t_acc = seg.t0;
             remaining = seg.t1 - seg.t0;
+            need_segment = false;
+        }
+        float u_dist = next_float(sg);
+        float dt = -log(max(1.0 - u_dist, 1e-30)) / kappa;
+
+        if (dt >= remaining) {
+            // Passed the segment end: tr / tr_pdf = exp(-kappa * remaining) / exp(-kappa * remaining) = 1.0.
+            // Restart in the next segment (memoryless).
+            need_segment = true;
             continue;
         }
 
@@ -385,25 +392,30 @@ float3 eval_shadow_transmittance(
         } else {
             // Ratio tracking in one flat loop over majorant segments (see sample_real_interaction).
             // The safety cap counts free-flight draws across segments.
+            // Single next() call site at the loop top, as in sample_real_interaction.
             MajorantIterator maj_it = MajorantIterator(media, vol, shadow_ray.origin, shadow_ray.dir, t0, t1);
             MajorantSegment seg;
-            if (!maj_it.next(seg))
-                continue;
-            float kappa = seg.kappa;
-            float t_cur = seg.t0;
-            float t_seg_end = seg.t1;
+            float kappa = 1.0;
+            float t_cur = 0.0;
+            float t_seg_end = 0.0;
+            bool need_segment = true;
 
             for (uint iter = 0u; iter < 4096u; ++iter) {
-                float u = next_float(sg);
-                float dt = -log(max(1.0 - u, 1e-30)) / kappa;
-                t_cur += dt;
-                if (t_cur >= t_seg_end) {
-                    // Restart in the next segment (memoryless), or leave this medium after the last one.
+                if (need_segment) {
+                    // Leave this medium after the last segment.
                     if (!maj_it.next(seg))
                         break;
                     kappa = seg.kappa;
                     t_cur = seg.t0;
                     t_seg_end = seg.t1;
+                    need_segment = false;
+                }
+                float u = next_float(sg);
+                float dt = -log(max(1.0 - u, 1e-30)) / kappa;
+                t_cur += dt;
+                if (t_cur >= t_seg_end) {
+                    // Restart in the next segment (memoryless).
+                    need_segment = true;
                     continue;
                 }
 
@@ -1184,7 +1196,7 @@ public void adjoint_replay_sm(
 
         // Record the completed segment for Kernel 2 (even if depth limit ends the path here)
         float interval = escaped_medium ? t_bound : walk.t;
-        if (isfinite(interval) && interval > 0.0 && vol.medium_type == MEDIUM_TYPE_HETEROGENEOUS) {
+        if (isfinite(interval) && interval > 0.0 && is_heterogeneous_medium(vol)) {
             uint suffix_depth = escaped_medium ? (depth + 1u) : depth;
             bool is_tail = (seg_ord >= (n_slots - 1u));
             float seg_w = (throughput_seg.x + throughput_seg.y + throughput_seg.z) * (1.0 / 3.0);
@@ -1442,7 +1454,7 @@ public void adjoint_probes_sm(
     float3 adj_scatt = rec.adj_scatt * inv_sel_w;
 
     VolumeDesc vol = media.volumes[rec.medium_idx];
-    if (vol.medium_type != MEDIUM_TYPE_HETEROGENEOUS)
+    if (!is_heterogeneous_medium(vol))
         return;
 
     // Restrict probe samples strictly to the medium AABB
@@ -1743,32 +1755,39 @@ public void adjoint_replay_prb(
             // Null-collision walk in one flat loop over majorant segments (see sample_real_interaction).
             // The safety cap counts free-flight draws across segments; on hitting it, `walk` keeps its
             // initial escaped state with unit weight.
+            // Single next() call site at the loop top, as in sample_real_interaction.
             MajorantIterator maj_it = MajorantIterator(media, vol, ray.origin, ray.dir, 0.0, t_bound);
             MajorantSegment seg;
-            if (maj_it.next(seg)) {
-                float kappa = seg.kappa;
-                float t_acc = seg.t0;
-                float remaining = seg.t1 - seg.t0;
+            {
+                float kappa = 1.0;
+                float t_acc = 0.0;
+                float remaining = 0.0;
                 float3 weight = float3(1.0);
+                bool need_segment = true;
 
                 for (uint iter = 0u; iter < 4096u; ++iter) {
+                    if (need_segment) {
+                        if (!maj_it.next(seg)) {
+                            // Escape after the last segment.
+                            walk.scattered = false;
+                            walk.t = t_bound;
+                            walk.p = ray.origin + t_bound * ray.dir;
+                            walk.weight = weight;
+                            walk.scatter_prob = 1.0;
+                            break;
+                        }
+                        kappa = seg.kappa;
+                        t_acc = seg.t0;
+                        remaining = seg.t1 - seg.t0;
+                        need_segment = false;
+                    }
                     float u_dist = next_float(sg);
                     float dt = -log(max(1.0 - u_dist, 1e-30)) / kappa;
 
                     if (dt >= remaining) {
-                        // Restart in the next segment (memoryless), or escape after the last one.
-                        if (maj_it.next(seg)) {
-                            kappa = seg.kappa;
-                            t_acc = seg.t0;
-                            remaining = seg.t1 - seg.t0;
-                            continue;
-                        }
-                        walk.scattered = false;
-                        walk.t = t_bound;
-                        walk.p = ray.origin + t_bound * ray.dir;
-                        walk.weight = weight;
-                        walk.scatter_prob = 1.0;
-                        break;
+                        // Restart in the next segment (memoryless).
+                        need_segment = true;
+                        continue;
                     }
 
 

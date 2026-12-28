@@ -4,13 +4,26 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Sequence
+from typing import Any, Sequence
 
 import falcor2 as f2
 import numpy as np
 import slangpy as spy
 
+from .adaptive import AdaptiveVolume
 from .volume import HeterogeneousVolume, HomogeneousVolume, VolumeBundle
+
+
+def _make_grid_volume(
+    grid: np.ndarray,
+    adaptive: dict[str, Any] | None,
+    **medium: Any,
+) -> HeterogeneousVolume | AdaptiveVolume:
+    """Dense `HeterogeneousVolume`, or `AdaptiveVolume.from_dense(grid, **adaptive, **medium)`
+    when `adaptive` is given (keys: root_dims, max_depth, tol, empty_eps, majorant_scale)."""
+    if adaptive is None:
+        return HeterogeneousVolume(sigma_t_grid=grid, **medium)
+    return AdaptiveVolume.from_dense(grid, **dict(adaptive), **medium)
 
 
 @dataclass
@@ -105,6 +118,7 @@ def make_mitsuba_pr1939_scene(
     height: int = 16,
     include_sphere: bool = True,
     light_radiance: float | tuple[float, float, float] = 1.0,
+    adaptive: dict[str, Any] | None = None,
 ) -> VolumeScene:
     """Build the Falcor2 equivalent of `make_scene` from Mitsuba PR #1939's test suite.
 
@@ -113,6 +127,9 @@ def make_mitsuba_pr1939_scene(
     - Heterogeneous grid volume covering `[-1, 1]^3`, `albedo = 0.8`, `scale = 2.0`
     - Optional opaque diffuse sphere embedded inside the medium at `[0.5, 0, 0]`,
       `radius = 0.35`, `reflectance = [0.5, 0.5, 0.5]`
+    - `adaptive=dict(root_dims=..., max_depth=..., tol=..., empty_eps=...)` builds the medium
+      as an `AdaptiveVolume` via `from_dense` (tol / empty_eps in sigma units, i.e. after
+      `medium_scale`) instead of a dense grid
     """
     scene = f2.Scene.create(device)
 
@@ -156,8 +173,9 @@ def make_mitsuba_pr1939_scene(
     scene.update()
 
     scaled_grid = (np.asarray(grid, dtype=np.float32) * float(grid_scale)).astype(np.float32)
-    vol = HeterogeneousVolume(
-        sigma_t_grid=scaled_grid,
+    vol = _make_grid_volume(
+        scaled_grid,
+        adaptive,
         aabb_min=(-1.0, -1.0, -1.0),
         aabb_max=(1.0, 1.0, 1.0),
         albedo=albedo,
@@ -248,8 +266,13 @@ def make_multiview_scene(
     albedo: float | tuple[float, float, float] = 0.85,
     medium_scale: float = 2.0,
     anisotropy: float = 0.2,
+    adaptive: dict[str, Any] | None = None,
 ) -> tuple[f2.Scene, list[f2.Camera], VolumeBundle]:
-    """Create a multi-view Falcor2 scene with directional + ambient lighting for inverse volume rendering."""
+    """Create a multi-view Falcor2 scene with directional + ambient lighting for inverse volume rendering.
+
+    `adaptive=dict(...)` builds the medium as an `AdaptiveVolume.from_dense` tree (see
+    `make_mitsuba_pr1939_scene`).
+    """
     scene = f2.Scene.create(device)
 
     # Soft ambient light + directional key light for rich 3D shading cues
@@ -291,8 +314,9 @@ def make_multiview_scene(
         )
 
     scene.update()
-    vol = HeterogeneousVolume(
-        sigma_t_grid=np.asarray(grid, dtype=np.float32),
+    vol = _make_grid_volume(
+        np.asarray(grid, dtype=np.float32),
+        adaptive,
         aabb_min=(-1.0, -1.0, -1.0),
         aabb_max=(1.0, 1.0, 1.0),
         albedo=albedo,
