@@ -230,6 +230,9 @@ class AdaptiveVolume:
           over the region's dense cell centers <= tol (plus a 4-ulp relative float slack), otherwise
           interior and recurse.
 
+        Negative `tol` and `empty_eps` force a uniform tree: every node is refined down to depth k
+        and none is empty (e.g. a constant initial grid for optimization on a full tree).
+
         Remaining kwargs (aabb_min, aabb_max, albedo, scale, anisotropy, use_nee, majorant_scale)
         are passed to the constructor.
         """

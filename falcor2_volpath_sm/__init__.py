@@ -5,6 +5,7 @@ from . import media_tools
 from .adaptive import AdaptiveVolume
 from .autograd import VolumeAdamOptimizer, make_torch_render_function
 from .device import SLANG_DIR, create_device, get_slang_include_paths
+from .optim import GPUVolumeOptimizer
 from .integrator import (
     PRBVolpathIntegrator,
     PRBVolpathSMIntegrator,
@@ -44,6 +45,7 @@ __all__ = [
     "PRBVolpathIntegrator",
     "PRBVolpathSMNode",
     "VolumeAdamOptimizer",
+    "GPUVolumeOptimizer",
     "make_torch_render_function",
     "add_look_at_camera",
     "make_mitsuba_pr1939_scene",

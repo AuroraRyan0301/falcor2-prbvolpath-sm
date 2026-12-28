@@ -2,6 +2,8 @@
 // Maintenance and debug compute kernels for participating media (see docs/adaptive_grid.md).
 //
 // Maintenance (used by VolumeBundle): node majorant refresh for adaptive brick trees.
+// Optimization (used by GPUVolumeOptimizer / VolumeBundle.refresh_majorants): in-place Adam step
+// and dense-grid majorant reduction.
 // Debug / test: point evaluation, gradient splatting and majorant-segment traversal through the
 // same medium_* functions the integrator uses, for any medium type.
 
@@ -140,4 +142,135 @@ void debug_trace_segments(
         ++n;
     }
     segment_counts[i] = n;
+}
+
+// ---------------------------------------------------------------------------------------------
+// Phase 2: GPU optimization on a fixed tree (docs/adaptive_grid.md, "Phase 2 contract").
+// Parameters (grid_data), gradients (grid_grad) and Adam moments share one float layout.
+// ---------------------------------------------------------------------------------------------
+
+/// Byte size of one packed VolumeDesc and byte offset of its `majorant` field
+/// (keep in sync with _VOLUME_DESC_STRUCT in falcor2_volpath_sm/volume.py).
+static const uint VOLUME_DESC_BYTES = 96u;
+static const uint VOLUME_DESC_MAJORANT_OFFSET = 44u;
+/// Threads per group of the 1D maintenance kernels below.
+static const uint MEDIA_TOOLS_GROUP_SIZE = 64u;
+
+/// One Adam step on elements [begin, begin + count) of params / grads / moment1 / moment2
+/// (same index in all four buffers). Float32 mirror of VolumeAdamOptimizer.step (autograd.py):
+///   g = isfinite(grad) ? grad : 0
+///   m = beta1 * m + (1 - beta1) * g;  v = beta2 * v + (1 - beta2) * g * g
+///   p = clamp(p - lr * (m / bias_correction1) / (sqrt(v / bias_correction2) + eps), min_value, max_value)
+/// bias_correction_k = 1 - beta_k^t is precomputed by the caller. Gradients are not cleared.
+/// beta1 / beta2 are doubles so that (1 - beta_k) is formed in double precision and then rounded,
+/// as NumPy does with the Python-float betas: from a float32 beta2 = 0.999, 1 - beta2 would be
+/// off by 1.3e-5 relative. Pass Python floats (or float64).
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void adam_step(
+    uint3 tid : SV_DispatchThreadID,
+    RWStructuredBuffer<float> params,
+    RWByteAddressBuffer grads,
+    RWStructuredBuffer<float> moment1,
+    RWStructuredBuffer<float> moment2,
+    uniform uint begin,
+    uniform uint count,
+    uniform float lr,
+    uniform double beta1,
+    uniform double beta2,
+    uniform float eps,
+    uniform float bias_correction1,
+    uniform float bias_correction2,
+    uniform float min_value,
+    uniform float max_value
+)
+{
+    if (tid.x >= count)
+        return;
+    uint i = begin + tid.x;
+    float g = asfloat(grads.Load(i * 4u));
+    if (!isfinite(g))
+        g = 0.0;
+    float b1 = float(beta1);
+    float b2 = float(beta2);
+    float one_minus_b1 = float(1.0l - beta1);
+    float one_minus_b2 = float(1.0l - beta2);
+    // `precise` keeps the NumPy operation order (no FMA contraction).
+    precise float m = b1 * moment1[i] + one_minus_b1 * g;
+    precise float v = b2 * moment2[i] + one_minus_b2 * (g * g);
+    moment1[i] = m;
+    moment2[i] = v;
+    precise float m_hat = m / bias_correction1;
+    precise float v_hat = v / bias_correction2;
+    precise float p = params[i] - (lr * m_hat) / (sqrt(v_hat) + eps);
+    params[i] = clamp(p, min_value, max_value);
+}
+
+groupshared uint gs_dense_reduce_max;
+
+/// Atomic max of asuint(max(x, 0)) over grid_data[begin, begin + count) into 32-bit word `slot`
+/// of scratch. Non-negative floats order like their bit patterns, so a uint atomic max is exact
+/// (float atomic max is not available on all GPUs). NaN and negative values count as 0.
+/// The caller zeroes the scratch word first. One element per thread; the group reduces through
+/// wave ops and groupshared memory and issues at most one global atomic, only when its maximum
+/// exceeds the current value.
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void dense_reduce_max(
+    uint3 tid : SV_DispatchThreadID,
+    StructuredBuffer<float> grid_data,
+    RWByteAddressBuffer scratch,
+    uniform uint slot,
+    uniform uint begin,
+    uniform uint count
+)
+{
+    // 1D dispatch with numthreads(64, 1, 1): the group-local index is tid.x % 64.
+    uint local = tid.x % MEDIA_TOOLS_GROUP_SIZE;
+    uint bits = 0u;
+    if (tid.x < count) {
+        float x = grid_data[begin + tid.x];
+        if (x > 0.0) // false for NaN, -0.0 and negatives
+            bits = asuint(x);
+    }
+    if (local == 0u)
+        gs_dense_reduce_max = 0u;
+    GroupMemoryBarrierWithGroupSync();
+    uint wave_max = WaveActiveMax(bits);
+    if (WaveIsFirstLane() && wave_max != 0u) {
+        uint unused;
+        InterlockedMax(gs_dense_reduce_max, wave_max, unused);
+    }
+    GroupMemoryBarrierWithGroupSync();
+    if (local == 0u) {
+        uint group_max = gs_dense_reduce_max;
+        uint addr = slot * 4u;
+        // Plain load first: most groups cannot raise the maximum and skip the atomic.
+        if (group_max > scratch.Load(addr)) {
+            uint unused;
+            scratch.InterlockedMax(addr, group_max, unused);
+        }
+    }
+}
+
+/// One thread: VolumeDesc[volume_index].majorant = max(asfloat(scratch word slot) * factor,
+/// min_majorant), with factor = scale * majorant_scale. Reproduces
+/// HeterogeneousVolume.compute_majorant(); no other descriptor bytes are written.
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void dense_write_majorant(
+    uint3 tid : SV_DispatchThreadID,
+    RWByteAddressBuffer volume_descs,
+    RWByteAddressBuffer scratch,
+    uniform uint slot,
+    uniform uint volume_index,
+    uniform float factor,
+    uniform float min_majorant
+)
+{
+    if (tid.x != 0u)
+        return;
+    float vmax = asfloat(scratch.Load(slot * 4u));
+    float majorant = max(vmax * factor, min_majorant);
+    volume_descs.Store(volume_index * VOLUME_DESC_BYTES + VOLUME_DESC_MAJORANT_OFFSET, asuint(majorant));
 }

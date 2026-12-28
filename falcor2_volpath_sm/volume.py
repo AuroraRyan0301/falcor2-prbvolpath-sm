@@ -207,6 +207,7 @@ class VolumeBundle:
     _grid_data_buffer: spy.Buffer | None = field(default=None, init=False, repr=False)
     _grid_grad_buffer: spy.Buffer | None = field(default=None, init=False, repr=False)
     _nodes_buffer: spy.Buffer | None = field(default=None, init=False, repr=False)
+    _majorant_scratch: spy.Buffer | None = field(default=None, init=False, repr=False)
     _grid_offsets: list[int] = field(default_factory=list, init=False, repr=False)
     _node_offsets: list[int] = field(default_factory=list, init=False, repr=False)
     _total_grid_floats: int = field(default=0, init=False, repr=False)
@@ -215,7 +216,13 @@ class VolumeBundle:
         self.upload()
 
     def upload(self) -> None:
-        """Pack descriptors, voxel grids, bricks and nodes, upload them, refresh node majorants."""
+        """Pack descriptors, voxel grids, bricks and nodes, upload them, refresh node majorants.
+
+        This is the topology-change path: it reallocates every buffer (a `GPUVolumeOptimizer`
+        on this bundle then resets its state). Parameter-only changes can use `set_params`.
+        Dense `VolumeDesc.majorant`s come from the host (`compute_majorant`), so uploads are
+        bit-identical to earlier versions; adaptive majorants are computed on the GPU.
+        """
         packed = pack_media(self.volumes)
         self._grid_offsets = packed.grid_offsets
         self._node_offsets = packed.node_offsets
@@ -225,15 +232,23 @@ class VolumeBundle:
         self._volume_buffer = self.device.create_buffer(
             size=desc_arr.nbytes,
             struct_size=_VOLUME_DESC_STRUCT.size,
-            usage=spy.BufferUsage.shader_resource,
+            # unordered_access: dense_write_majorant refreshes VolumeDesc.majorant in place.
+            usage=(
+                spy.BufferUsage.unordered_access
+                | spy.BufferUsage.shader_resource
+                | spy.BufferUsage.copy_source
+                | spy.BufferUsage.copy_destination
+            ),
             data=desc_arr,
         )
 
         self._grid_data_buffer = self.device.create_buffer(
             size=packed.grid_data.nbytes,
             struct_size=4,
+            # unordered_access: GPUVolumeOptimizer updates parameters in place.
             usage=(
-                spy.BufferUsage.shader_resource
+                spy.BufferUsage.unordered_access
+                | spy.BufferUsage.shader_resource
                 | spy.BufferUsage.copy_source
                 | spy.BufferUsage.copy_destination
             ),
@@ -262,44 +277,122 @@ class VolumeBundle:
             ),
             data=packed.nodes.reshape(-1),
         )
-        self._refresh_adaptive_majorants()
 
-    def _refresh_adaptive_majorants(self) -> None:
-        """Fill adaptive node majorants on the GPU: leaves, then interior levels deepest first."""
+        # One 32-bit max-reduction slot per volume (slot = volume index) for dense_reduce_max.
+        self._majorant_scratch = self.device.create_buffer(
+            size=max(len(self.volumes), 1) * 4,
+            struct_size=4,
+            usage=(
+                spy.BufferUsage.unordered_access
+                | spy.BufferUsage.shader_resource
+                | spy.BufferUsage.copy_source
+                | spy.BufferUsage.copy_destination
+            ),
+        )
         adaptive = [i for i, v in enumerate(self.volumes) if isinstance(v, AdaptiveVolume)]
-        if not adaptive:
+        if adaptive:
+            self.refresh_majorants(volume_indices=adaptive)
+
+    def param_range(self, volume_index: int) -> tuple[int, int]:
+        """(begin, count): float range of a volume's parameters in `grid_data` / `grid_grad`.
+
+        Dense grids: the flattened (nx, ny, nz, C) grid. Adaptive volumes: all bricks.
+        Homogeneous volumes have no parameters (count = 0).
+        """
+        vol = self.volumes[volume_index]
+        count = int(vol.num_floats) if _is_grid_volume(vol) else 0
+        return int(self._grid_offsets[volume_index]), count
+
+    def refresh_majorants(
+        self,
+        command_encoder: spy.CommandEncoder | None = None,
+        volume_indices: list[int] | None = None,
+    ) -> None:
+        """Recompute majorants on the GPU from the current `grid_data`.
+
+        - Dense volumes: `VolumeDesc.majorant = max(max(grid, 0) * scale * majorant_scale,
+          min_majorant)` (as `HeterogeneousVolume.compute_majorant`), via dense_reduce_max /
+          dense_write_majorant.
+        - Adaptive volumes: leaf node majorants, then interior levels deepest first; the
+          (informational) `VolumeDesc.majorant` is set to the global max node majorant.
+
+        `volume_indices=None` refreshes every dense and adaptive volume; homogeneous volumes are
+        skipped. With `command_encoder` the kernels are only recorded (the caller submits);
+        without one they are submitted and waited for. Host-side volume objects are not changed.
+        """
+        if volume_indices is None:
+            volume_indices = list(range(len(self.volumes)))
+        indices = [int(i) for i in volume_indices if _is_grid_volume(self.volumes[int(i)])]
+        if not indices:
             return
         from .media_tools import get_media_tools_module
 
         module = get_media_tools_module(self.device)
-        cmd = self.device.create_command_encoder()
-        for i in adaptive:
+        own = command_encoder is None
+        cmd = self.device.create_command_encoder() if own else command_encoder
+        assert self._majorant_scratch is not None
+        cmd.clear_buffer(self._majorant_scratch)
+        for i in indices:
             vol = self.volumes[i]
-            base = self._node_offsets[i]
-            module.adaptive_update_leaf_majorants.dispatch(
-                thread_count=spy.uint3(vol.num_nodes, 1, 1),
-                nodes=self._nodes_buffer,
-                grid_data=self._grid_data_buffer,
-                node_begin=int(base),
-                node_count=int(vol.num_nodes),
-                brick_offset=int(self._grid_offsets[i]),
-                channels=int(vol.channels),
-                majorant_factor=float(vol.scale) * float(vol.majorant_scale),
-                command_encoder=cmd,
-            )
-            offs = vol.level_offsets
-            # Level d can hold interior nodes only if level d + 1 exists.
-            for d in range(len(offs) - 3, -1, -1):
-                count = offs[d + 1] - offs[d]
-                module.adaptive_update_interior_majorants.dispatch(
+            if isinstance(vol, AdaptiveVolume):
+                self._record_adaptive_majorants(module, cmd, i)
+            begin, count = self.param_range(i)
+            if count > 0:
+                module.dense_reduce_max.dispatch(
                     thread_count=spy.uint3(count, 1, 1),
-                    nodes=self._nodes_buffer,
-                    node_begin=int(base + offs[d]),
-                    node_count=int(count),
+                    grid_data=self._grid_data_buffer,
+                    scratch=self._majorant_scratch,
+                    slot=int(i),
+                    begin=int(begin),
+                    count=int(count),
                     command_encoder=cmd,
                 )
-        self.device.submit_command_buffer(cmd.finish())
-        self.device.wait()
+            if isinstance(vol, AdaptiveVolume):
+                # Global max node majorant = max(max(bricks), 0) * factor (no floor).
+                factor, min_majorant = float(vol.scale) * float(vol.majorant_scale), 0.0
+            else:
+                factor = float(vol.scale) * float(vol.majorant_scale)
+                min_majorant = float(vol.min_majorant)
+            module.dense_write_majorant.dispatch(
+                thread_count=spy.uint3(1, 1, 1),
+                volume_descs=self._volume_buffer,
+                scratch=self._majorant_scratch,
+                slot=int(i),
+                volume_index=int(i),
+                factor=factor,
+                min_majorant=min_majorant,
+                command_encoder=cmd,
+            )
+        if own:
+            self.device.submit_command_buffer(cmd.finish())
+            self.device.wait()
+
+    def _record_adaptive_majorants(self, module, cmd: spy.CommandEncoder, i: int) -> None:
+        """Record the node majorant kernels of adaptive volume i: leaves, then interior levels."""
+        vol = self.volumes[i]
+        base = self._node_offsets[i]
+        module.adaptive_update_leaf_majorants.dispatch(
+            thread_count=spy.uint3(vol.num_nodes, 1, 1),
+            nodes=self._nodes_buffer,
+            grid_data=self._grid_data_buffer,
+            node_begin=int(base),
+            node_count=int(vol.num_nodes),
+            brick_offset=int(self._grid_offsets[i]),
+            channels=int(vol.channels),
+            majorant_factor=float(vol.scale) * float(vol.majorant_scale),
+            command_encoder=cmd,
+        )
+        offs = vol.level_offsets
+        # Level d can hold interior nodes only if level d + 1 exists.
+        for d in range(len(offs) - 3, -1, -1):
+            count = offs[d + 1] - offs[d]
+            module.adaptive_update_interior_majorants.dispatch(
+                thread_count=spy.uint3(count, 1, 1),
+                nodes=self._nodes_buffer,
+                node_begin=int(base + offs[d]),
+                node_count=int(count),
+                command_encoder=cmd,
+            )
 
     def update_grid(self, volume_index: int, new_grid: np.ndarray) -> None:
         """Update a heterogeneous volume's extinction grid and refresh GPU buffers."""
@@ -325,12 +418,72 @@ class VolumeBundle:
             raise TypeError(f"Volume {volume_index} is not an AdaptiveVolume")
         return vol
 
+    def _param_shape(self, volume_index: int) -> tuple[int, ...]:
+        vol = self.volumes[volume_index]
+        if isinstance(vol, AdaptiveVolume):
+            return tuple(vol.bricks.shape)
+        if isinstance(vol, HeterogeneousVolume):
+            return tuple(vol.shape)
+        raise TypeError(f"Volume {volume_index} has no parameters")
+
     def read_params(self, volume_index: int = 0) -> np.ndarray:
-        """Download an adaptive volume's bricks from the GPU, shape (n_bricks, 8, 8, 8, C)."""
-        vol = self._adaptive(volume_index)
+        """Download a volume's current parameters from the GPU.
+
+        Adaptive volumes: bricks, shape (n_bricks, 8, 8, 8, C). Dense volumes: the grid,
+        shape (nx, ny, nz, C). These are the values the shaders see, which differ from the
+        host-side arrays after `GPUVolumeOptimizer` steps (see `download_params`).
+        """
+        shape = self._param_shape(volume_index)
+        begin, count = self.param_range(volume_index)
         raw = self.grid_data_buffer.to_numpy().view(np.float32)
-        off = self._grid_offsets[volume_index]
-        return raw[off : off + vol.num_floats].reshape(vol.bricks.shape).copy()
+        return raw[begin : begin + count].reshape(shape).copy()
+
+    def set_params(self, volume_index: int, values: np.ndarray) -> None:
+        """Write a dense grid or adaptive bricks (same shape) into the existing `grid_data`
+        buffer without reallocating, then refresh that volume's majorants on the GPU.
+
+        The host-side array (`sigma_t_grid` / `bricks`) is updated too, so a later `upload()`
+        keeps the values. Unlike `update_grid` / `update_params`, buffer identities and any
+        `GPUVolumeOptimizer` state are preserved.
+        """
+        vol = self.volumes[volume_index]
+        shape = self._param_shape(volume_index)
+        arr = np.asarray(values, dtype=np.float32)
+        if arr.ndim == len(shape) - 1 and shape[-1] == 1:
+            arr = arr[..., None]
+        if arr.shape != shape:
+            raise ValueError(f"Expected parameter shape {shape}, got {arr.shape}")
+        arr = np.ascontiguousarray(arr, dtype=np.float32)
+        if isinstance(vol, AdaptiveVolume):
+            vol.bricks = arr
+        else:
+            vol.sigma_t_grid = arr
+        begin, count = self.param_range(volume_index)
+        if count == 0:
+            return
+        cmd = self.device.create_command_encoder()
+        cmd.upload_buffer_data(self.grid_data_buffer, begin * 4, arr.reshape(-1))
+        self.refresh_majorants(cmd, [volume_index])
+        self.device.submit_command_buffer(cmd.finish())
+        self.device.wait()
+
+    def download_params(self, volume_indices: list[int] | None = None) -> None:
+        """Copy the GPU parameters back into the host-side volume arrays (`sigma_t_grid` /
+        `bricks`), e.g. after GPU optimization and before an `upload()` or saving."""
+        if volume_indices is None:
+            volume_indices = [i for i, v in enumerate(self.volumes) if _is_grid_volume(v)]
+        if not volume_indices:
+            return
+        raw = self.grid_data_buffer.to_numpy().view(np.float32)
+        for i in volume_indices:
+            vol = self.volumes[i]
+            shape = self._param_shape(i)
+            begin, count = self.param_range(i)
+            arr = np.ascontiguousarray(raw[begin : begin + count].reshape(shape), dtype=np.float32)
+            if isinstance(vol, AdaptiveVolume):
+                vol.bricks = arr
+            else:
+                vol.sigma_t_grid = arr
 
     def update_params(self, volume_index: int, bricks: np.ndarray) -> None:
         """Replace an adaptive volume's bricks (same shape), re-upload and refresh majorants."""
@@ -412,6 +565,12 @@ class VolumeBundle:
     def nodes_buffer(self) -> spy.Buffer:
         assert self._nodes_buffer is not None
         return self._nodes_buffer
+
+    def read_majorant(self, volume_index: int) -> float:
+        """Download `VolumeDesc.majorant` of one volume as currently stored on the GPU."""
+        raw = self.volume_buffer.to_numpy().view(np.uint8)
+        off = int(volume_index) * _VOLUME_DESC_STRUCT.size
+        return float(_VOLUME_DESC_STRUCT.unpack_from(raw[off : off + _VOLUME_DESC_STRUCT.size].tobytes())[11])
 
     def media_binding(self) -> dict[str, spy.Buffer]:
         """Return the kernel binding for the `media` entry-point parameter.
