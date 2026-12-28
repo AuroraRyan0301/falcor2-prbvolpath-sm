@@ -46,6 +46,19 @@ public struct VolumeDesc
     public uint _pad1;
 };
 
+/// All participating-media GPU resources, bound as a single `uniform MediaData media`
+/// entry-point parameter. Python binds it from `VolumeBundle.media_binding()`
+/// (falcor2_volpath_sm/volume.py); keep the field names in sync with that dict.
+public struct MediaData
+{
+    /// Packed per-medium descriptors (`volume_count` entries).
+    public StructuredBuffer<VolumeDesc> volumes;
+    /// All heterogeneous extinction grids concatenated as flat floats.
+    public StructuredBuffer<float> grid_data;
+    /// Gradient accumulator with the same float layout as `grid_data`.
+    public RWByteAddressBuffer grid_grad;
+};
+
 /// Result of ray-AABB intersection.
 public struct AABBHit
 {
@@ -92,22 +105,25 @@ public bool point_in_aabb(const float3 p, const float3 bmin, const float3 bmax)
     return all(p >= bmin) && all(p <= bmax);
 }
 
-/// Portable lock-free float32 atomic add on a raw RWByteAddressBuffer.
+/// Native float32 atomic add on a raw RWByteAddressBuffer (`float_index` counts floats).
+/// On SPIR-V this is OpAtomicFAddEXT and needs shaderBufferFloat32AtomicAdd
+/// (VK_EXT_shader_atomic_float). Zero, NaN and Inf contributions are dropped.
 public void atomic_add_float(RWByteAddressBuffer buf, uint float_index, float value)
 {
     if (value == 0.0 || isnan(value) || isinf(value))
         return;
 
-    uint byte_addr = float_index * 4u;
-    uint expected = buf.Load(byte_addr);
-    [MaxIters(128)]
-    while (true) {
-        uint desired = asuint(asfloat(expected) + value);
-        uint actual;
-        buf.InterlockedCompareExchange(byte_addr, expected, desired, actual);
-        if (actual == expected)
-            break;
-        expected = actual;
+    __target_switch
+    {
+    case spirv:
+        // This is exactly how RWByteAddressBuffer.InterlockedAddF32 lowers on SPIR-V. Calling
+        // InterlockedAddF32 directly also declares spvAtomicFloat32MinMaxEXT (Slang's
+        // atomic_glsl_hlsl_nvapi_cuda_metal_float1 alias), which the emitted code never uses
+        // but which upgrades the profile and prints warning E41012 on devices without
+        // float atomic min/max.
+        __atomic_add(__getEquivalentStructuredBuffer<float>(buf)[float_index], value);
+    default:
+        buf.InterlockedAddF32(float_index * 4u, value);
     }
 }
 
@@ -117,6 +133,10 @@ public uint voxel_float_index(const VolumeDesc vol, uint x, uint y, uint z, uint
 {
     return vol.grid_offset + ((x * vol.grid_dims.y + y) * vol.grid_dims.z + z) * vol.grid_channels + c;
 }
+
+// ---------------------------------------------------------------------------
+// Dense voxel grid (MEDIUM_TYPE_HETEROGENEOUS)
+// ---------------------------------------------------------------------------
 
 /// Load raw grid value at integer voxel coordinates (x, y, z) as float3.
 float3 load_voxel_rgb(StructuredBuffer<float> grid_data, const VolumeDesc vol, uint x, uint y, uint z)
@@ -129,15 +149,11 @@ float3 load_voxel_rgb(StructuredBuffer<float> grid_data, const VolumeDesc vol, u
     return float3(grid_data[base], grid_data[base + 1u], grid_data[base + 2u]);
 }
 
-/// Evaluate trilinearly interpolated extinction sigma_t(p) for a VolumeDesc.
+/// Evaluate trilinearly interpolated extinction sigma_t(p) of a dense grid medium.
 /// Uses cell-centered coordinates matching Mitsuba 3's `gridvolume`:
 ///   coord = clamp(u * dims - 0.5, 0, dims - 1).
-public float3 eval_volume_sigma_t(StructuredBuffer<float> grid_data, const VolumeDesc vol, const float3 p_ws)
+public float3 dense_eval_sigma_t(StructuredBuffer<float> grid_data, const VolumeDesc vol, const float3 p_ws)
 {
-    if (vol.medium_type == MEDIUM_TYPE_HOMOGENEOUS) {
-        return vol.const_sigma_t * vol.scale;
-    }
-
     float3 extent = max(vol.aabb_max - vol.aabb_min, float3(1e-12));
     float3 u = (p_ws - vol.aabb_min) / extent;
     // Clamp to [0, 1] inside the volume domain
@@ -174,9 +190,9 @@ public float3 eval_volume_sigma_t(StructuredBuffer<float> grid_data, const Volum
 }
 
 /// Adjoint trilinear splat: given dL/d(sigma_t) and dL/d(sigma_s) at world position p_ws,
-/// accumulates dL/d(grid_data) into `grid_grad` using the exact adjoint of `eval_volume_sigma_t`.
+/// accumulates dL/d(grid_data) into `grid_grad` using the exact adjoint of `dense_eval_sigma_t`.
 /// Note: sigma_s = albedo * sigma_t, so total dL/d(sigma_t) = d_sigma_t + albedo * d_sigma_s.
-public void splat_volume_extinction_grad(
+public void dense_accumulate_grad(
     RWByteAddressBuffer grid_grad,
     const VolumeDesc vol,
     const float3 p_ws,
@@ -184,9 +200,6 @@ public void splat_volume_extinction_grad(
     const float3 d_sigma_s
 )
 {
-    if (vol.medium_type != MEDIUM_TYPE_HETEROGENEOUS)
-        return;
-
     float3 g_sigma_t = (d_sigma_t + vol.albedo * d_sigma_s) * vol.scale;
     if (!any(g_sigma_t != float3(0.0)))
         return;
@@ -240,3 +253,97 @@ public void splat_volume_extinction_grad(
         }
     }
 }
+
+// ---------------------------------------------------------------------------
+// Medium-type dispatch. A scene can mix medium types, so dispatch is at runtime
+// on `vol.medium_type`.
+// ---------------------------------------------------------------------------
+
+/// Extinction sigma_t(p) (already multiplied by `vol.scale`) of medium `vol` at world position `p`.
+public float3 medium_eval_sigma_t(MediaData media, const VolumeDesc vol, const float3 p)
+{
+    switch (vol.medium_type) {
+    case MEDIUM_TYPE_HETEROGENEOUS:
+        return dense_eval_sigma_t(media.grid_data, vol, p);
+    // Phase 1: MEDIUM_TYPE_ADAPTIVE (brick tree) lookup goes here.
+    default:
+        return vol.const_sigma_t * vol.scale;
+    }
+}
+
+/// Accumulate dL/d(parameters) of medium `vol` into `media.grid_grad`, given dL/d(sigma_t)
+/// and dL/d(sigma_s) at world position `p`. Homogeneous media have no gradient storage.
+public void medium_accumulate_grad(
+    MediaData media,
+    const VolumeDesc vol,
+    const float3 p,
+    const float3 d_sigma_t,
+    const float3 d_sigma_s
+)
+{
+    switch (vol.medium_type) {
+    case MEDIUM_TYPE_HETEROGENEOUS:
+        dense_accumulate_grad(media.grid_grad, vol, p, d_sigma_t, d_sigma_s);
+        break;
+    // Phase 1: MEDIUM_TYPE_ADAPTIVE (brick tree) adjoint splat goes here.
+    default:
+        break;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Majorant segments for null-collision tracking.
+// ---------------------------------------------------------------------------
+
+/// Ray interval [t0, t1] over which the scalar majorant `kappa` bounds sigma_t in every channel.
+public struct MajorantSegment
+{
+    public float t0;
+    public float t1;
+    public float kappa;
+};
+
+/// Iterates the majorant segments of medium `vol` along a ray, front to back, over [t_min, t_max].
+/// Null-collision trackers take exponential steps with each segment's `kappa`; a step that
+/// passes the segment end moves to the next segment and restarts at its `t0` (valid because
+/// the exponential distribution is memoryless).
+///
+/// Dense grids (MEDIUM_TYPE_HETEROGENEOUS) yield exactly one segment [t_min, t_max] with
+/// kappa = vol.majorant, and none if kappa <= 0 or t_max <= t_min.
+public struct MajorantIterator
+{
+    float t_min;
+    float t_max;
+    float kappa;
+    bool done;
+
+    public __init(
+        MediaData media,
+        const VolumeDesc vol,
+        const float3 origin,
+        const float3 dir,
+        const float t_min,
+        const float t_max
+    )
+    {
+        // Phase 1: MEDIUM_TYPE_ADAPTIVE will walk the brick tree along (origin, dir) here
+        // and yield one segment per traversed node with that node's majorant.
+        this.t_min = t_min;
+        this.t_max = t_max;
+        this.kappa = vol.majorant;
+        this.done = (this.kappa <= 0.0) || (t_max <= t_min);
+    }
+
+    /// Writes the next segment to `seg` and returns true, or returns false when exhausted.
+    [mutating]
+    public bool next(out MajorantSegment seg)
+    {
+        seg.t0 = t_min;
+        seg.t1 = t_max;
+        seg.kappa = kappa;
+        if (done)
+            return false;
+        done = true;
+        return true;
+    }
+};

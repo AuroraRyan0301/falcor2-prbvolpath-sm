@@ -8,7 +8,7 @@ module segment_record;
 /// Kernel 1 (path replay) and Kernel 2 (deferred sample-matching probes).
 ///
 /// Mirrors `_SegmentRecord` from Mitsuba 3's `prbvolpath_sm.py`.
-/// Explicitly 16-byte aligned (112 bytes total = 7 x float4).
+/// Explicitly 16-byte aligned (80 bytes total = 5 x float4).
 public struct SegmentRecord
 {
     /// World-space segment start position.

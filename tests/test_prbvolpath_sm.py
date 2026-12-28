@@ -25,7 +25,6 @@ from falcor2_volpath_sm import (
     PRBVolpathSMIntegrator,
     PRBVolpathSMNode,
     VolumeAdamOptimizer,
-    create_device,
     make_colored_slab_scene,
     make_mitsuba_pr1939_scene,
     make_multiview_scene,
@@ -39,11 +38,6 @@ SM_CONFIGS = [
     pytest.param({"mode": "sample_matching", "segment_slots": 1}, id="prbvolpath_sm_linear"),
     pytest.param({"mode": "sample_matching", "segment_slots": 5}, id="prbvolpath_sm_quad"),
 ]
-
-
-@pytest.fixture(scope="module")
-def device() -> spy.Device:
-    return create_device()
 
 
 def make_grid() -> np.ndarray:

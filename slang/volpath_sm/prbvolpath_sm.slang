@@ -153,10 +153,10 @@ bool is_scene_occluded(const Ray ray, const uint has_scene_geometry)
 }
 
 /// Find the volume index containing world point `p`, or -1 if in vacuum.
-int find_containing_volume(const float3 p, StructuredBuffer<VolumeDesc> volumes, const uint volume_count)
+int find_containing_volume(const float3 p, MediaData media, const uint volume_count)
 {
     for (uint i = 0u; i < volume_count; ++i) {
-        if (point_in_aabb(p, volumes[i].aabb_min, volumes[i].aabb_max))
+        if (point_in_aabb(p, media.volumes[i].aabb_min, media.volumes[i].aabb_max))
             return int(i);
     }
     return -1;
@@ -166,7 +166,7 @@ int find_containing_volume(const float3 p, StructuredBuffer<VolumeDesc> volumes,
 int find_nearest_volume_entry(
     const Ray ray,
     const float t_max,
-    StructuredBuffer<VolumeDesc> volumes,
+    MediaData media,
     const uint volume_count,
     out float out_t_enter,
     out float out_t_exit
@@ -177,7 +177,7 @@ int find_nearest_volume_entry(
     float best_exit = 0.0;
 
     for (uint i = 0u; i < volume_count; ++i) {
-        AABBHit bh = intersect_aabb(ray.origin, ray.dir, volumes[i].aabb_min, volumes[i].aabb_max);
+        AABBHit bh = intersect_aabb(ray.origin, ray.dir, media.volumes[i].aabb_min, media.volumes[i].aabb_max);
         if (bh.hit && bh.t_enter > 0.0 && bh.t_enter < best_t && (bh.t_exit - bh.t_enter) > 2.0 * MED_BOUNDARY_EPS) {
             best = int(i);
             best_t = bh.t_enter;
@@ -227,8 +227,8 @@ struct WalkResult
 /// Mirrors `PRBVolpathSMIntegrator.sample_real_interaction` in Mitsuba 3 PR #1939.
 /// For homogeneous media, performs analytic single-step exponential free-flight sampling.
 WalkResult sample_real_interaction(
+    MediaData media,
     const VolumeDesc vol,
-    StructuredBuffer<float> grid_data,
     const Ray ray,
     const float max_t,
     const uint channel,
@@ -270,30 +270,36 @@ WalkResult sample_real_interaction(
         return res;
     }
 
-    // Heterogeneous medium: null-collision walk using scalar majorant `kappa`.
-    // Using a scalar majorant guarantees exact unbiased tracking across all RGB channels.
-    float kappa = vol.majorant;
-    if (kappa <= 0.0)
-        return res;
-
-    float t_acc = 0.0;
-    float remaining = max_t;
+    // Heterogeneous medium: null-collision walk over majorant segments, each with a
+    // scalar majorant `kappa`. A scalar majorant guarantees exact unbiased tracking
+    // across all RGB channels.
     float3 weight = float3(1.0);
 
-    // Safety cap prevents infinite loops in degenerate configs while staying unbiased
-    // for all practical optical depths.
+    // Single flat loop over free-flight draws; crossing a segment end moves to the next
+    // majorant segment in place. (A nested segment/collision loop measured ~5-15% slower.)
+    // The safety cap counts free-flight draws across segments; it prevents infinite loops in
+    // degenerate configs while staying unbiased for all practical optical depths.
+    MajorantIterator maj_it = MajorantIterator(media, vol, ray.origin, ray.dir, 0.0, max_t);
+    MajorantSegment seg;
+    if (!maj_it.next(seg))
+        return res;
+    float kappa = seg.kappa;
+    float t_acc = seg.t0;
+    float remaining = seg.t1 - seg.t0;
+
     for (uint iter = 0u; iter < 4096u; ++iter) {
         float u_dist = next_float(sg);
         float dt = -log(max(1.0 - u_dist, 1e-30)) / kappa;
 
         if (dt >= remaining) {
-            // Escaped segment: tr / tr_pdf = exp(-kappa * remaining) / exp(-kappa * remaining) = 1.0
-            res.scattered = false;
-            res.t = max_t;
-            res.p = ray.origin + max_t * ray.dir;
-            res.weight = weight;
-            res.scatter_prob = 1.0;
-            return res;
+            // Passed the segment end: tr / tr_pdf = exp(-kappa * remaining) / exp(-kappa * remaining) = 1.0.
+            // Restart in the next segment (memoryless), or escape after the last one.
+            if (!maj_it.next(seg))
+                break;
+            kappa = seg.kappa;
+            t_acc = seg.t0;
+            remaining = seg.t1 - seg.t0;
+            continue;
         }
 
         // Tentative collision at t_acc + dt: tr / tr_pdf = 1.0 / kappa
@@ -301,7 +307,7 @@ WalkResult sample_real_interaction(
 
         float t_col = t_acc + dt;
         float3 p_col = ray.origin + t_col * ray.dir;
-        float3 st = eval_volume_sigma_t(grid_data, vol, p_col);
+        float3 st = medium_eval_sigma_t(media, vol, p_col);
         float3 ss = vol.albedo * st;
         float3 sn = max(float3(kappa) - st, float3(0.0));
 
@@ -334,6 +340,7 @@ WalkResult sample_real_interaction(
         }
     }
 
+    // Escaped past the last segment (or hit the collision cap).
     res.scattered = false;
     res.t = max_t;
     res.p = ray.origin + max_t * ray.dir;
@@ -345,14 +352,12 @@ WalkResult sample_real_interaction(
 /// Evaluate transmittance along a shadow ray across all scene volumes using ratio tracking
 /// (for heterogeneous media) and Beer-Lambert (for homogeneous media).
 /// If `accumulate_grad` is true, accumulates the exact shadow-ray transmittance adjoint
-/// `-adj_nee / sigma_n` into `grid_grad` at every ratio-tracking collision.
+/// `-adj_nee / sigma_n` into `media.grid_grad` at every ratio-tracking collision.
 float3 eval_shadow_transmittance(
     const Ray shadow_ray,
     const uint has_scene_geometry,
-    StructuredBuffer<VolumeDesc> volumes,
+    MediaData media,
     const uint volume_count,
-    StructuredBuffer<float> grid_data,
-    RWByteAddressBuffer grid_grad,
     const bool accumulate_grad,
     const float3 adj_nee,
     inout UniformSampleGenerator sg
@@ -364,7 +369,7 @@ float3 eval_shadow_transmittance(
     float3 tr = float3(1.0);
 
     for (uint v = 0u; v < volume_count; ++v) {
-        VolumeDesc vol = volumes[v];
+        VolumeDesc vol = media.volumes[v];
         AABBHit bh = intersect_aabb(shadow_ray.origin, shadow_ray.dir, vol.aabb_min, vol.aabb_max);
         if (!bh.hit)
             continue;
@@ -378,20 +383,33 @@ float3 eval_shadow_transmittance(
             float3 st = vol.const_sigma_t * vol.scale;
             tr *= exp(-st * (t1 - t0));
         } else {
-            float kappa = vol.majorant;
-            if (kappa <= 0.0)
+            // Ratio tracking in one flat loop over majorant segments (see sample_real_interaction).
+            // The safety cap counts free-flight draws across segments.
+            MajorantIterator maj_it = MajorantIterator(media, vol, shadow_ray.origin, shadow_ray.dir, t0, t1);
+            MajorantSegment seg;
+            if (!maj_it.next(seg))
                 continue;
+            float kappa = seg.kappa;
+            float t_cur = seg.t0;
+            float t_seg_end = seg.t1;
 
-            float t_cur = t0;
             for (uint iter = 0u; iter < 4096u; ++iter) {
                 float u = next_float(sg);
                 float dt = -log(max(1.0 - u, 1e-30)) / kappa;
                 t_cur += dt;
-                if (t_cur >= t1)
-                    break;
+                if (t_cur >= t_seg_end) {
+                    // Restart in the next segment (memoryless), or leave this medium after the last one.
+                    if (!maj_it.next(seg))
+                        break;
+                    kappa = seg.kappa;
+                    t_cur = seg.t0;
+                    t_seg_end = seg.t1;
+                    continue;
+                }
+
 
                 float3 p_rt = shadow_ray.origin + t_cur * shadow_ray.dir;
-                float3 st = eval_volume_sigma_t(grid_data, vol, p_rt);
+                float3 st = medium_eval_sigma_t(media, vol, p_rt);
                 float3 sn = max(float3(kappa) - st, float3(0.0));
                 float3 mult = sn / kappa;
 
@@ -401,7 +419,7 @@ float3 eval_shadow_transmittance(
                         sn.y > 0.0 ? (-adj_nee.y / sn.y) : 0.0,
                         sn.z > 0.0 ? (-adj_nee.z / sn.z) : 0.0
                     );
-                    splat_volume_extinction_grad(grid_grad, vol, p_rt, d_st, float3(0.0));
+                    medium_accumulate_grad(media, vol, p_rt, d_st, float3(0.0));
                 }
 
                 tr *= mult;
@@ -448,10 +466,8 @@ float3 sample_emitter_transmitted(
     const bool is_surface,
     const LightSampleInput light_input,
     const uint has_scene_geometry,
-    StructuredBuffer<VolumeDesc> volumes,
+    MediaData media,
     const uint volume_count,
-    StructuredBuffer<float> grid_data,
-    RWByteAddressBuffer grid_grad,
     const bool accumulate_grad,
     const float3 adj_nee,
     inout UniformSampleGenerator sg,
@@ -476,10 +492,8 @@ float3 sample_emitter_transmitted(
     float3 tr = eval_shadow_transmittance(
         sray,
         has_scene_geometry,
-        volumes,
+        media,
         volume_count,
-        grid_data,
-        grid_grad,
         accumulate_grad,
         adj_nee,
         sg
@@ -494,9 +508,7 @@ float3 probe_direct_medium(
     const float3 wi_ws,
     const LightSampleInput light_input,
     const IntegratorSettings settings,
-    StructuredBuffer<VolumeDesc> volumes,
-    StructuredBuffer<float> grid_data,
-    RWByteAddressBuffer dummy_grad,
+    MediaData media,
     inout UniformSampleGenerator sg
 )
 {
@@ -511,10 +523,8 @@ float3 probe_direct_medium(
         false,
         light_input,
         settings.has_scene_geometry,
-        volumes,
+        media,
         settings.volume_count,
-        grid_data,
-        dummy_grad,
         false,
         float3(0.0),
         sg,
@@ -537,9 +547,7 @@ float3 probe_direct_medium(
 float3 trace_primal_path(
     Ray ray,
     const IntegratorSettings settings,
-    StructuredBuffer<VolumeDesc> volumes,
-    StructuredBuffer<float> grid_data,
-    RWByteAddressBuffer dummy_grad,
+    MediaData media,
     const SuffixInit suffix,
     inout UniformSampleGenerator sg
 )
@@ -550,7 +558,7 @@ float3 trace_primal_path(
     uint depth = suffix.is_suffix ? suffix.depth : 0u;
     int medium_idx = suffix.is_suffix
         ? suffix.medium_idx
-        : find_containing_volume(ray.origin, volumes, settings.volume_count);
+        : find_containing_volume(ray.origin, media, settings.volume_count);
     float3 last_scatter_pos = suffix.is_suffix ? suffix.last_scatter_pos : ray.origin;
     float3 last_scatter_normal = suffix.is_suffix ? suffix.last_scatter_normal : float3(0.0);
     float last_scatter_pdf = suffix.is_suffix ? suffix.last_scatter_pdf : 1.0;
@@ -580,7 +588,7 @@ float3 trace_primal_path(
         if (medium_idx < 0) {
             SceneHit sh = trace_scene_ray(ray, settings.has_scene_geometry);
             float t_enter, t_exit;
-            int hit_med = find_nearest_volume_entry(ray, sh.t, volumes, settings.volume_count, t_enter, t_exit);
+            int hit_med = find_nearest_volume_entry(ray, sh.t, media, settings.volume_count, t_enter, t_exit);
             if (hit_med >= 0) {
                 // Cross null volume boundary without incrementing depth
                 ray.origin = ray.origin + (t_enter + MED_BOUNDARY_EPS) * ray.dir;
@@ -665,10 +673,8 @@ float3 trace_primal_path(
                     true,
                     light_input,
                     settings.has_scene_geometry,
-                    volumes,
+                    media,
                     settings.volume_count,
-                    grid_data,
-                    dummy_grad,
                     false,
                     float3(0.0),
                     sg,
@@ -702,7 +708,7 @@ float3 trace_primal_path(
         }
 
         // Case 2: Ray is inside participating medium `medium_idx`
-        VolumeDesc vol = volumes[uint(medium_idx)];
+        VolumeDesc vol = media.volumes[uint(medium_idx)];
         AABBHit bh = intersect_aabb(ray.origin, ray.dir, vol.aabb_min, vol.aabb_max);
         if (!bh.hit || bh.t_exit <= 1e-6) {
             medium_idx = -1;
@@ -715,7 +721,7 @@ float3 trace_primal_path(
         bool hit_surface_inside = sh.valid && (sh.t <= t_med_exit);
         float t_bound = hit_surface_inside ? sh.t : t_med_exit;
 
-        WalkResult walk = sample_real_interaction(vol, grid_data, ray, t_bound, channel, sg);
+        WalkResult walk = sample_real_interaction(media, vol, ray, t_bound, channel, sg);
         bool escaped_medium = !walk.scattered;
         bool act_medium_scatter = walk.scattered;
 
@@ -749,10 +755,8 @@ float3 trace_primal_path(
                     false,
                     light_input,
                     settings.has_scene_geometry,
-                    volumes,
+                    media,
                     settings.volume_count,
-                    grid_data,
-                    dummy_grad,
                     false,
                     float3(0.0),
                     sg,
@@ -848,10 +852,8 @@ float3 trace_primal_path(
                 true,
                 light_input,
                 settings.has_scene_geometry,
-                volumes,
+                media,
                 settings.volume_count,
-                grid_data,
-                dummy_grad,
                 false,
                 float3(0.0),
                 sg,
@@ -897,9 +899,7 @@ public void primal_pass(
     uint3 dispatch_id : SV_DispatchThreadID,
     uniform Camera camera,
     uniform IntegratorSettings settings,
-    StructuredBuffer<VolumeDesc> volumes,
-    StructuredBuffer<float> grid_data,
-    RWByteAddressBuffer dummy_grad,
+    uniform MediaData media,
     RWStructuredBuffer<float4> lane_radiance,
     RWByteAddressBuffer image_accum,
     uniform uint write_lane_state
@@ -921,7 +921,7 @@ public void primal_pass(
     SuffixInit no_suffix = {};
     no_suffix.is_suffix = false;
 
-    float3 L = trace_primal_path(ray, settings, volumes, grid_data, dummy_grad, no_suffix, sg);
+    float3 L = trace_primal_path(ray, settings, media, no_suffix, sg);
 
     if (write_lane_state != 0u) {
         lane_radiance[lane_idx] = float4(L, 0.0);
@@ -945,9 +945,7 @@ public void adjoint_replay_sm(
     uint3 dispatch_id : SV_DispatchThreadID,
     uniform Camera camera,
     uniform IntegratorSettings settings,
-    StructuredBuffer<VolumeDesc> volumes,
-    StructuredBuffer<float> grid_data,
-    RWByteAddressBuffer grid_grad,
+    uniform MediaData media,
     StructuredBuffer<float4> lane_radiance,
     StructuredBuffer<float4> image_grad,
     RWStructuredBuffer<SegmentRecord> records,
@@ -987,7 +985,7 @@ public void adjoint_replay_sm(
     float3 throughput = float3(1.0);
 
     uint depth = 0u;
-    int medium_idx = find_containing_volume(ray.origin, volumes, settings.volume_count);
+    int medium_idx = find_containing_volume(ray.origin, media, settings.volume_count);
     float3 last_scatter_pos = ray.origin;
     float3 last_scatter_normal = float3(0.0);
     float last_scatter_pdf = 1.0;
@@ -1013,7 +1011,7 @@ public void adjoint_replay_sm(
         if (medium_idx < 0) {
             SceneHit sh = trace_scene_ray(ray, settings.has_scene_geometry);
             float t_enter, t_exit;
-            int hit_med = find_nearest_volume_entry(ray, sh.t, volumes, settings.volume_count, t_enter, t_exit);
+            int hit_med = find_nearest_volume_entry(ray, sh.t, media, settings.volume_count, t_enter, t_exit);
             if (hit_med >= 0) {
                 ray.origin = ray.origin + (t_enter + MED_BOUNDARY_EPS) * ray.dir;
                 ray.t_min = 0.0;
@@ -1095,10 +1093,8 @@ public void adjoint_replay_sm(
                     true,
                     light_input,
                     settings.has_scene_geometry,
-                    volumes,
+                    media,
                     settings.volume_count,
-                    grid_data,
-                    grid_grad,
                     false,
                     float3(0.0),
                     sg,
@@ -1122,10 +1118,8 @@ public void adjoint_replay_sm(
                         true,
                         light_input,
                         settings.has_scene_geometry,
-                        volumes,
+                        media,
                         settings.volume_count,
-                        grid_data,
-                        grid_grad,
                         true,
                         dL * contrib,
                         nee_sg,
@@ -1152,7 +1146,7 @@ public void adjoint_replay_sm(
         }
 
         // Case 2: Inside participating medium `medium_idx`
-        VolumeDesc vol = volumes[uint(medium_idx)];
+        VolumeDesc vol = media.volumes[uint(medium_idx)];
         AABBHit bh = intersect_aabb(ray.origin, ray.dir, vol.aabb_min, vol.aabb_max);
         if (!bh.hit || bh.t_exit <= 1e-6) {
             medium_idx = -1;
@@ -1166,7 +1160,7 @@ public void adjoint_replay_sm(
         bool hit_surface_inside = sh.valid && (sh.t <= t_med_exit);
         float t_bound = hit_surface_inside ? sh.t : t_med_exit;
 
-        WalkResult walk = sample_real_interaction(vol, grid_data, ray, t_bound, channel, sg);
+        WalkResult walk = sample_real_interaction(media, vol, ray, t_bound, channel, sg);
         bool escaped_medium = !walk.scattered;
         bool act_medium_scatter = walk.scattered;
 
@@ -1244,10 +1238,8 @@ public void adjoint_replay_sm(
                     false,
                     light_input,
                     settings.has_scene_geometry,
-                    volumes,
+                    media,
                     settings.volume_count,
-                    grid_data,
-                    grid_grad,
                     false,
                     float3(0.0),
                     sg,
@@ -1272,10 +1264,8 @@ public void adjoint_replay_sm(
                         false,
                         light_input,
                         settings.has_scene_geometry,
-                        volumes,
+                        media,
                         settings.volume_count,
-                        grid_data,
-                        grid_grad,
                         true,
                         dL * contrib,
                         nee_sg,
@@ -1363,10 +1353,8 @@ public void adjoint_replay_sm(
                 true,
                 light_input,
                 settings.has_scene_geometry,
-                volumes,
+                media,
                 settings.volume_count,
-                grid_data,
-                grid_grad,
                 false,
                 float3(0.0),
                 sg,
@@ -1389,10 +1377,8 @@ public void adjoint_replay_sm(
                     true,
                     light_input,
                     settings.has_scene_geometry,
-                    volumes,
+                    media,
                     settings.volume_count,
-                    grid_data,
-                    grid_grad,
                     true,
                     dL * contrib,
                     nee_sg,
@@ -1430,9 +1416,7 @@ public void adjoint_replay_sm(
 public void adjoint_probes_sm(
     uint3 dispatch_id : SV_DispatchThreadID,
     uniform IntegratorSettings settings,
-    StructuredBuffer<VolumeDesc> volumes,
-    StructuredBuffer<float> grid_data,
-    RWByteAddressBuffer grid_grad,
+    uniform MediaData media,
     StructuredBuffer<SegmentRecord> records,
     StructuredBuffer<float> lane_reservoir_weight_sum,
     uniform uint total_records
@@ -1457,7 +1441,7 @@ public void adjoint_probes_sm(
     float3 adj_trans = rec.adj_trans * inv_sel_w;
     float3 adj_scatt = rec.adj_scatt * inv_sel_w;
 
-    VolumeDesc vol = volumes[rec.medium_idx];
+    VolumeDesc vol = media.volumes[rec.medium_idx];
     if (vol.medium_type != MEDIUM_TYPE_HETEROGENEOUS)
         return;
 
@@ -1496,9 +1480,7 @@ public void adjoint_probes_sm(
                 -rec.direction,
                 nee_input,
                 settings,
-                volumes,
-                grid_data,
-                grid_grad,
+                media,
                 probe_sg
             );
 
@@ -1522,9 +1504,7 @@ public void adjoint_probes_sm(
                     float3 L_suffix = trace_primal_path(
                         suffix_ray,
                         settings,
-                        volumes,
-                        grid_data,
-                        grid_grad,
+                        media,
                         suffix,
                         probe_sg
                     );
@@ -1539,7 +1519,7 @@ public void adjoint_probes_sm(
         // Joint matched sample evaluation of transmittance (-) and in-scattering (+)
         float3 d_sigma_t = -adj_trans * inv_pdf;
         float3 d_sigma_s = (adj_scatt * Li) * inv_pdf;
-        splat_volume_extinction_grad(grid_grad, vol, p_sub, d_sigma_t, d_sigma_s);
+        medium_accumulate_grad(media, vol, p_sub, d_sigma_t, d_sigma_s);
     }
 }
 
@@ -1556,9 +1536,7 @@ public void adjoint_replay_prb(
     uint3 dispatch_id : SV_DispatchThreadID,
     uniform Camera camera,
     uniform IntegratorSettings settings,
-    StructuredBuffer<VolumeDesc> volumes,
-    StructuredBuffer<float> grid_data,
-    RWByteAddressBuffer grid_grad,
+    uniform MediaData media,
     StructuredBuffer<float4> lane_radiance,
     StructuredBuffer<float4> image_grad
 )
@@ -1584,7 +1562,7 @@ public void adjoint_replay_prb(
     float3 throughput = float3(1.0);
 
     uint depth = 0u;
-    int medium_idx = find_containing_volume(ray.origin, volumes, settings.volume_count);
+    int medium_idx = find_containing_volume(ray.origin, media, settings.volume_count);
     float3 last_scatter_pos = ray.origin;
     float3 last_scatter_normal = float3(0.0);
     float last_scatter_pdf = 1.0;
@@ -1605,7 +1583,7 @@ public void adjoint_replay_prb(
         if (medium_idx < 0) {
             SceneHit sh = trace_scene_ray(ray, settings.has_scene_geometry);
             float t_enter, t_exit;
-            int hit_med = find_nearest_volume_entry(ray, sh.t, volumes, settings.volume_count, t_enter, t_exit);
+            int hit_med = find_nearest_volume_entry(ray, sh.t, media, settings.volume_count, t_enter, t_exit);
             if (hit_med >= 0) {
                 ray.origin = ray.origin + (t_enter + MED_BOUNDARY_EPS) * ray.dir;
                 ray.t_min = 0.0;
@@ -1686,10 +1664,8 @@ public void adjoint_replay_prb(
                     true,
                     light_input,
                     settings.has_scene_geometry,
-                    volumes,
+                    media,
                     settings.volume_count,
-                    grid_data,
-                    grid_grad,
                     false,
                     float3(0.0),
                     sg,
@@ -1712,10 +1688,8 @@ public void adjoint_replay_prb(
                         true,
                         light_input,
                         settings.has_scene_geometry,
-                        volumes,
+                        media,
                         settings.volume_count,
-                        grid_data,
-                        grid_grad,
                         true,
                         dL * contrib,
                         nee_sg,
@@ -1742,7 +1716,7 @@ public void adjoint_replay_prb(
         }
 
         // Inside medium: replay exact walk while differentiating null & real collisions directly
-        VolumeDesc vol = volumes[uint(medium_idx)];
+        VolumeDesc vol = media.volumes[uint(medium_idx)];
         AABBHit bh = intersect_aabb(ray.origin, ray.dir, vol.aabb_min, vol.aabb_max);
         if (!bh.hit || bh.t_exit <= 1e-6) {
             medium_idx = -1;
@@ -1764,12 +1738,17 @@ public void adjoint_replay_prb(
         walk.scatter_prob = 1.0;
 
         if (vol.medium_type == MEDIUM_TYPE_HOMOGENEOUS) {
-            walk = sample_real_interaction(vol, grid_data, ray, t_bound, channel, sg);
+            walk = sample_real_interaction(media, vol, ray, t_bound, channel, sg);
         } else {
-            float kappa = vol.majorant;
-            if (kappa > 0.0) {
-                float t_acc = 0.0;
-                float remaining = t_bound;
+            // Null-collision walk in one flat loop over majorant segments (see sample_real_interaction).
+            // The safety cap counts free-flight draws across segments; on hitting it, `walk` keeps its
+            // initial escaped state with unit weight.
+            MajorantIterator maj_it = MajorantIterator(media, vol, ray.origin, ray.dir, 0.0, t_bound);
+            MajorantSegment seg;
+            if (maj_it.next(seg)) {
+                float kappa = seg.kappa;
+                float t_acc = seg.t0;
+                float remaining = seg.t1 - seg.t0;
                 float3 weight = float3(1.0);
 
                 for (uint iter = 0u; iter < 4096u; ++iter) {
@@ -1777,6 +1756,13 @@ public void adjoint_replay_prb(
                     float dt = -log(max(1.0 - u_dist, 1e-30)) / kappa;
 
                     if (dt >= remaining) {
+                        // Restart in the next segment (memoryless), or escape after the last one.
+                        if (maj_it.next(seg)) {
+                            kappa = seg.kappa;
+                            t_acc = seg.t0;
+                            remaining = seg.t1 - seg.t0;
+                            continue;
+                        }
                         walk.scattered = false;
                         walk.t = t_bound;
                         walk.p = ray.origin + t_bound * ray.dir;
@@ -1785,10 +1771,11 @@ public void adjoint_replay_prb(
                         break;
                     }
 
+
                     weight *= (1.0 / kappa);
                     float t_col = t_acc + dt;
                     float3 p_col = ray.origin + t_col * ray.dir;
-                    float3 st = eval_volume_sigma_t(grid_data, vol, p_col);
+                    float3 st = medium_eval_sigma_t(media, vol, p_col);
                     float3 ss = vol.albedo * st;
                     float3 sn = max(float3(kappa) - st, float3(0.0));
 
@@ -1802,7 +1789,7 @@ public void adjoint_replay_prb(
                             ss.y > 0.0 ? (dL.y * L.y / ss.y) : 0.0,
                             ss.z > 0.0 ? (dL.z * L.z / ss.z) : 0.0
                         );
-                        splat_volume_extinction_grad(grid_grad, vol, p_col, float3(0.0), d_ss);
+                        medium_accumulate_grad(media, vol, p_col, float3(0.0), d_ss);
 
                         walk.scattered = true;
                         walk.t = t_col;
@@ -1819,7 +1806,7 @@ public void adjoint_replay_prb(
                             sn.y > 0.0 ? (-dL.y * L.y / sn.y) : 0.0,
                             sn.z > 0.0 ? (-dL.z * L.z / sn.z) : 0.0
                         );
-                        splat_volume_extinction_grad(grid_grad, vol, p_col, d_st, float3(0.0));
+                        medium_accumulate_grad(media, vol, p_col, d_st, float3(0.0));
 
                         float null_prob = 1.0 - real_prob;
                         weight *= (null_prob > 0.0) ? (sn / null_prob) : float3(0.0);
@@ -1866,10 +1853,8 @@ public void adjoint_replay_prb(
                     false,
                     light_input,
                     settings.has_scene_geometry,
-                    volumes,
+                    media,
                     settings.volume_count,
-                    grid_data,
-                    grid_grad,
                     false,
                     float3(0.0),
                     sg,
@@ -1893,10 +1878,8 @@ public void adjoint_replay_prb(
                         false,
                         light_input,
                         settings.has_scene_geometry,
-                        volumes,
+                        media,
                         settings.volume_count,
-                        grid_data,
-                        grid_grad,
                         true,
                         dL * contrib,
                         nee_sg,
@@ -1982,10 +1965,8 @@ public void adjoint_replay_prb(
                 true,
                 light_input,
                 settings.has_scene_geometry,
-                volumes,
+                media,
                 settings.volume_count,
-                grid_data,
-                grid_grad,
                 false,
                 float3(0.0),
                 sg,
@@ -2008,10 +1989,8 @@ public void adjoint_replay_prb(
                     true,
                     light_input,
                     settings.has_scene_geometry,
-                    volumes,
+                    media,
                     settings.volume_count,
-                    grid_data,
-                    grid_grad,
                     true,
                     dL * contrib,
                     nee_sg,

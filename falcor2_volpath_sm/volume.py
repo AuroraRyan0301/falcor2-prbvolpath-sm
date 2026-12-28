@@ -244,3 +244,16 @@ class VolumeBundle:
     def grid_grad_buffer(self) -> spy.Buffer:
         assert self._grid_grad_buffer is not None
         return self._grid_grad_buffer
+
+    def media_binding(self) -> dict[str, spy.Buffer]:
+        """Return the kernel binding for the `media` entry-point parameter.
+
+        Mirrors the `MediaData` struct in `slang/volpath_sm/volume.slang`. The keys must
+        match that struct's field names exactly (`volumes`, `grid_data`, `grid_grad`);
+        if you add, remove or rename a field on one side, change the other as well.
+        """
+        return {
+            "volumes": self.volume_buffer,
+            "grid_data": self.grid_data_buffer,
+            "grid_grad": self.grid_grad_buffer,
+        }

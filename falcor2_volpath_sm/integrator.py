@@ -280,6 +280,7 @@ class PRBVolpathSMIntegrator:
             data=np.zeros((num_pixels * 4,), dtype=np.float32),
         )
 
+        media = volumes.media_binding()
         cmd = self._device.create_command_encoder()
         sample_offset = 0
         while sample_offset < spp:
@@ -301,9 +302,7 @@ class PRBVolpathSMIntegrator:
                 thread_count=spy.uint3(num_lanes, 1, 1),
                 camera=cam_uniforms,
                 settings=settings,
-                volumes=volumes.volume_buffer,
-                grid_data=volumes.grid_data_buffer,
-                dummy_grad=volumes.grid_grad_buffer,
+                media=media,
                 lane_radiance=self._lane_radiance_buf,
                 image_accum=image_buf,
                 write_lane_state=0,
@@ -384,6 +383,7 @@ class PRBVolpathSMIntegrator:
             data=np.zeros((num_pixels * 4,), dtype=np.float32),
         )
 
+        media = volumes.media_binding()
         cmd = self._device.create_command_encoder()
         sample_offset = 0
         while sample_offset < spp:
@@ -408,9 +408,7 @@ class PRBVolpathSMIntegrator:
                 thread_count=spy.uint3(num_lanes, 1, 1),
                 camera=cam_uniforms,
                 settings=settings,
-                volumes=volumes.volume_buffer,
-                grid_data=volumes.grid_data_buffer,
-                dummy_grad=volumes.grid_grad_buffer,
+                media=media,
                 lane_radiance=self._lane_radiance_buf,
                 image_accum=image_buf,
                 write_lane_state=1,
@@ -423,9 +421,7 @@ class PRBVolpathSMIntegrator:
                     thread_count=spy.uint3(num_lanes, 1, 1),
                     camera=cam_uniforms,
                     settings=settings,
-                    volumes=volumes.volume_buffer,
-                    grid_data=volumes.grid_data_buffer,
-                    grid_grad=volumes.grid_grad_buffer,
+                    media=media,
                     lane_radiance=self._lane_radiance_buf,
                     image_grad=grad_buf,
                     records=self._records_buf,
@@ -438,9 +434,7 @@ class PRBVolpathSMIntegrator:
                 self._probes_sm_fn.dispatch(
                     thread_count=spy.uint3(total_records, 1, 1),
                     settings=settings,
-                    volumes=volumes.volume_buffer,
-                    grid_data=volumes.grid_data_buffer,
-                    grid_grad=volumes.grid_grad_buffer,
+                    media=media,
                     records=self._records_buf,
                     lane_reservoir_weight_sum=self._reservoir_buf,
                     total_records=total_records,
@@ -452,9 +446,7 @@ class PRBVolpathSMIntegrator:
                     thread_count=spy.uint3(num_lanes, 1, 1),
                     camera=cam_uniforms,
                     settings=settings,
-                    volumes=volumes.volume_buffer,
-                    grid_data=volumes.grid_data_buffer,
-                    grid_grad=volumes.grid_grad_buffer,
+                    media=media,
                     lane_radiance=self._lane_radiance_buf,
                     image_grad=grad_buf,
                     command_encoder=cmd,
