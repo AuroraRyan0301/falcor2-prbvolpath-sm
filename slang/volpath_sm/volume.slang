@@ -412,7 +412,7 @@ public void dense_accumulate_grad(
 }
 
 // ---------------------------------------------------------------------------
-// Adaptive brick tree (MEDIUM_TYPE_ADAPTIVE). Normative field definition: docs/adaptive_grid.md.
+// Adaptive brick tree (MEDIUM_TYPE_ADAPTIVE). Field definition: docs/adaptive_grid.md.
 // Coordinates: g = u * R ("root-grid units"; each root cell is a unit cube). A node at depth d
 // covers a cube of edge 2^-d in these units.
 // ---------------------------------------------------------------------------

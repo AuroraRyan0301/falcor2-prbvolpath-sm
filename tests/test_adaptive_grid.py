@@ -1,9 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Phase 1 adaptive (brick-tree) grid tests; see docs/adaptive_grid.md, tests A-I.
+"""Adaptive (brick-tree) grid tests; see docs/adaptive_grid.md.
 
-A. NumPy reference (no GPU): single brick == dense, from_dense round trips, mixed trees.
-B-E. GPU media kernels (media_tools.slang) against the NumPy reference.
-F-I. Rendering: dense equivalence, unbiasedness vs PRB, finite differences, Beer-Lambert.
+- NumPy reference (no GPU): single brick == dense, from_dense round trips, mixed trees.
+- GPU media kernels (media_tools.slang) against the NumPy reference.
+- Rendering: dense equivalence, unbiasedness vs PRB, finite differences, Beer-Lambert.
 """
 
 from __future__ import annotations
@@ -130,7 +130,7 @@ def sample_points(rng: np.random.Generator, vol: AdaptiveVolume, n: int) -> np.n
 
 
 @pytest.mark.parametrize("channels", [1, 3])
-def test_a_single_brick_equals_dense_reference(channels: int) -> None:
+def test_reference_single_brick_equals_dense(channels: int) -> None:
     rng = np.random.default_rng(2)
     g8 = rng.uniform(0.4, 1.6, size=(8, 8, 8, channels)).astype(np.float32)
     vol = AdaptiveVolume.from_dense(g8, root_dims=(1, 1, 1), max_depth=0, scale=MEDIUM_SCALE)
@@ -142,7 +142,7 @@ def test_a_single_brick_equals_dense_reference(channels: int) -> None:
 
 
 @pytest.mark.parametrize("channels", [1, 3])
-def test_a_from_dense_tol0_reproduces_cell_centers(channels: int) -> None:
+def test_from_dense_tol0_reproduces_cell_centers(channels: int) -> None:
     rng = np.random.default_rng(3)
     g = rng.uniform(0.2, 1.5, size=(32, 16, 32, channels)).astype(np.float32)
     g[0:16, :, 0:16] = 0.7  # constant root -> merged at depth 0 even with tol = 0
@@ -155,7 +155,7 @@ def test_a_from_dense_tol0_reproduces_cell_centers(channels: int) -> None:
 
 
 @pytest.mark.parametrize("channels", [1, 3])
-def test_a_mixed_tree_within_tol(channels: int) -> None:
+def test_from_dense_mixed_tree_within_tol(channels: int) -> None:
     g = make_mixed_grid(channels)
     vol = make_mixed_volume(channels)
     st = vol.stats()
@@ -171,7 +171,7 @@ def test_a_mixed_tree_within_tol(channels: int) -> None:
     assert np.all(dense[sigma.max(axis=-1) == 0.0] == 0.0)
 
 
-def test_a_from_dense_validation() -> None:
+def test_from_dense_validation() -> None:
     with pytest.raises(ValueError):
         AdaptiveVolume.from_dense(np.zeros((24, 16, 16)), root_dims=(1, 1, 1))  # not 8 * 2^k
     with pytest.raises(ValueError):
@@ -186,7 +186,7 @@ def test_a_from_dense_validation() -> None:
 
 
 @pytest.mark.parametrize("channels", [1, 3])
-def test_a_reference_adjoint_and_majorants(channels: int) -> None:
+def test_reference_adjoint_and_majorants(channels: int) -> None:
     rng = np.random.default_rng(4)
     vol = make_mixed_volume(channels, albedo=(0.3, 0.6, 0.9))
     pts = sample_points(rng, vol, 4000)
@@ -210,7 +210,7 @@ def test_a_reference_adjoint_and_majorants(channels: int) -> None:
     assert np.all(vol.eval_reference(pts).max(axis=1) <= maj[node])
 
 
-def test_a_pack_media_layout() -> None:
+def test_pack_media_layout() -> None:
     dense = HeterogeneousVolume(sigma_t_grid=np.full((4, 4, 4, 1), 0.5, np.float32))
     mixed = make_mixed_volume(1)
     homog = HomogeneousVolume(sigma_t=0.3)
@@ -277,7 +277,7 @@ def make_bundle(device: spy.Device, channels: int) -> tuple[VolumeBundle, Adapti
 
 
 @pytest.mark.parametrize("channels", [1, 3])
-def test_b_gpu_eval_matches_reference(device: spy.Device, channels: int) -> None:
+def test_gpu_eval_matches_reference(device: spy.Device, channels: int) -> None:
     bundle, vol, dense_grid = make_bundle(device, channels)
     rng = np.random.default_rng(7)
     pts = sample_points(rng, vol, 20000)
@@ -291,7 +291,7 @@ def test_b_gpu_eval_matches_reference(device: spy.Device, channels: int) -> None
 
 
 @pytest.mark.parametrize("channels", [1, 3])
-def test_c_gpu_accumulate_matches_reference(device: spy.Device, channels: int) -> None:
+def test_gpu_accumulate_matches_reference(device: spy.Device, channels: int) -> None:
     bundle, vol, _ = make_bundle(device, channels)
     rng = np.random.default_rng(8)
     pts = sample_points(rng, vol, 20000)
@@ -305,7 +305,7 @@ def test_c_gpu_accumulate_matches_reference(device: spy.Device, channels: int) -
 
 
 @pytest.mark.parametrize("channels", [1, 3])
-def test_d_gpu_majorants(device: spy.Device, channels: int) -> None:
+def test_gpu_majorants(device: spy.Device, channels: int) -> None:
     bundle, vol, _ = make_bundle(device, channels)
     types, indices, maj = bundle.read_nodes(1)
     np.testing.assert_array_equal(types, vol.node_types)
@@ -336,7 +336,7 @@ def _ray_aabb(o: np.ndarray, d: np.ndarray, bmin: float = -1.0, bmax: float = 1.
     return np.maximum(np.minimum(t0, t1).max(axis=1), 0.0), np.maximum(t0, t1).min(axis=1)
 
 
-def test_e_trace_segments(device: spy.Device) -> None:
+def test_trace_segments(device: spy.Device) -> None:
     bundle, vol, _ = make_bundle(device, 1)
     maj = vol.majorants_reference()
     rng = np.random.default_rng(10)
@@ -420,7 +420,7 @@ def _integrators(device: spy.Device) -> dict:
 
 
 @pytest.mark.parametrize("channels", [1, 3])
-def test_f_single_brick_rendering_matches_dense(device: spy.Device, channels: int) -> None:
+def test_single_brick_rendering_matches_dense(device: spy.Device, channels: int) -> None:
     rng = np.random.default_rng(11)
     grid = rng.uniform(0.4, 1.6, size=(8, 8, 8, channels)).astype(np.float32)
     anis = 0.0 if channels == 1 else 0.6
@@ -466,7 +466,7 @@ _PRB_REFERENCE: dict = {}
     "config",
     [pytest.param({"segment_slots": 1}, id="linear"), pytest.param({"segment_slots": 5}, id="quad")],
 )
-def test_g_unbiased_vs_prb(device: spy.Device, channels: int, config: dict) -> None:
+def test_unbiased_vs_prb(device: spy.Device, channels: int, config: dict) -> None:
     vscene = make_mitsuba_pr1939_scene(
         device, make_mixed_grid(channels), medium_scale=MEDIUM_SCALE, adaptive=MIXED
     )
@@ -491,7 +491,7 @@ def test_g_unbiased_vs_prb(device: spy.Device, channels: int, config: dict) -> N
     "config",
     [pytest.param({"segment_slots": 5}, id="quad"), pytest.param({"segment_slots": 1}, id="linear")],
 )
-def test_h_finite_differences(device: spy.Device, config: dict) -> None:
+def test_finite_differences(device: spy.Device, config: dict) -> None:
     h = 0.04
     n_seeds = 8
     vscene = make_mitsuba_pr1939_scene(device, make_mixed_grid(1), medium_scale=MEDIUM_SCALE, adaptive=MIXED)
@@ -535,7 +535,7 @@ def _orthographic_scene(device: spy.Device, volumes: list) -> VolumeScene:
     return VolumeScene(scene=scene, camera=camera, volumes=VolumeBundle(device=device, volumes=volumes), is_orthographic=True)
 
 
-def test_i_beer_lambert_constant_block(device: spy.Device) -> None:
+def test_beer_lambert_constant_block(device: spy.Device) -> None:
     sigma = np.array([0.1, 0.5, 1.0], dtype=np.float32)
     grid = np.zeros((32, 32, 32, 3), dtype=np.float32)
     grid[8:24, 8:24, 8:24] = sigma  # [-0.5, 0.5]^3: one depth-1 octant of each of the 8 roots

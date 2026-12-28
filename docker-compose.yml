@@ -20,7 +20,7 @@ services:
     user: "${HOST_UID:-1000}:${HOST_GID:-1000}"
     volumes:
       - .:/workspace
-      # Phase 3c data (astronaut-rotated scene, references, old Mitsuba results), read-only.
+      # External Mitsuba scene data (scenes, reference images, ground-truth volumes), read-only.
       - ${POSTTRACKING_DIR:-../sample-matching-old/PostTracking}:/data/PostTracking:ro
     working_dir: /workspace
     stdin_open: true

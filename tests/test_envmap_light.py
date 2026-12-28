@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Phase 3c: environment-map lighting (Falcor2 EnvMapLight) end to end, with a small synthetic,
+"""Environment-map lighting (Falcor2 EnvMapLight) end to end, with a small synthetic,
 clearly non-uniform lat-long map (gradient + bright spot) written to a temporary EXR.
 
 a. Camera rays through an empty (sigma = 0) medium see exactly the lat-long texture, looked up in

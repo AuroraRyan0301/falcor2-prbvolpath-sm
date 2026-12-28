@@ -1,18 +1,18 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Dense grid resampling (phase 3c): trilinear upsampling of a dense volume inside a
-`VolumeBundle`, as the old Mitsuba driver did (`python/optimize.py: upsample_grid`).
+"""Dense grid resampling: trilinear upsampling of a dense volume inside a `VolumeBundle`, as the
+Mitsuba optimization driver of the reference project does (`python/optimize.py: upsample_grid`).
 
-The old code calls `scipy.ndimage.zoom(values, factors, order=1, mode="nearest", prefilter=False,
+That driver calls `scipy.ndimage.zoom(values, factors, order=1, mode="nearest", prefilter=False,
 grid_mode=True)`: output cell centers map to input coordinates `(o + 0.5) * n_in / n_out - 0.5`,
 clamped to `[0, n_in - 1]`, then linear interpolation per axis. That is exactly our dense field
 (cell-centered, clamped trilinear) sampled at the new cell centers, so an upsampled grid renders
 the same field up to the new resolution's interpolation. `zoom_linear` implements it in NumPy
 (the image has no SciPy).
 
-On upsampling the old driver assigned new tensors to the Dr.Jit Adam optimizer; a shape change
+On upsampling that driver assigns new tensors to the Dr.Jit Adam optimizer; a shape change
 resets that parameter's state (moments and step count). `upsample_dense_volume` mirrors this
-with `GPUVolumeOptimizer.rebind(reset_state=True)`. (The old learning-rate halving after each
-upsampling step is part of the training schedule, see `examples/astronaut.py`.)
+with `GPUVolumeOptimizer.rebind(reset_state=True)`. Learning-rate changes at upsampling steps
+belong to the training schedule, not to this module.
 """
 
 from __future__ import annotations

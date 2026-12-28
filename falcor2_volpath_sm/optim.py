@@ -7,7 +7,7 @@ the majorant refresh into a single command encoder and submits it: no host trans
 allocation. Two parameter groups: extinction (lr, [min_value, max_value]) and albedo
 (albedo_lr, [albedo_min, albedo_max]), each with its own moment buffers. Topology changes
 (`topology.adapt_topology` / `compact`) carry the state over with `export_state` /
-`import_state`. See "Phase 2 contract" and "Phase 3a + 3b contract" in docs/adaptive_grid.md.
+`import_state`. Design: "GPU optimization" in docs/adaptive_grid.md.
 """
 
 from __future__ import annotations

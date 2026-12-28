@@ -1,13 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Phase 3b: topology adaptation (docs/adaptive_grid.md, "Phase 3a + 3b contract").
+"""Topology adaptation (docs/adaptive_grid.md, "Adaptivity").
 
-6. adaptive_brick_stats == NumPy reference (min / max / mean / albedo range, gradient norms,
+1. adaptive_brick_stats == NumPy reference (min / max / mean / albedo range, gradient norms,
    EMA incl. the reset sentinel).
-7. Refine through adapt_topology: valid tree, GPU eval == reference, bounded field and render
+2. Refine through adapt_topology: valid tree, GPU eval == reference, bounded field and render
    change, parameters synced from the GPU, Adam moments and stats remapped.
-8. Policy: budget, flat bricks and max-depth leaves never refined, descending score order.
-9. compact: prune / merge rules, majorants, GPU eval, render change, parameter count, moments.
-10. End to end: adaptive training from a coarse start vs dense, then compact().
+3. Policy: budget, flat bricks and max-depth leaves never refined, descending score order.
+4. compact: prune / merge rules, majorants, GPU eval, render change, parameter count, moments.
+5. End to end: adaptive training from a coarse start vs dense, then compact().
 """
 
 from __future__ import annotations

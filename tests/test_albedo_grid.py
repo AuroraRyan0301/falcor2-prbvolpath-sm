@@ -1,12 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Phase 3a: spatially varying RGB albedo grids (docs/adaptive_grid.md, "Phase 3a + 3b contract").
+"""Spatially varying RGB albedo grids (docs/adaptive_grid.md, "Albedo grids").
 
-2. GPU albedo eval == NumPy reference (dense, adaptive mixed tree with empty nodes, constant).
-3. GPU sigma and albedo adjoint (debug_accumulate_points_full) == NumPy reference.
-4. Albedo gradient vs central finite differences through the renderer (sample matching quad and
+1. GPU albedo eval == NumPy reference (dense, adaptive mixed tree with empty nodes, constant).
+2. GPU sigma and albedo adjoint (debug_accumulate_points_full) == NumPy reference.
+3. Albedo gradient vs central finite differences through the renderer (sample matching quad and
    linear), and sample matching vs PRB on albedo gradient sums where sigma > 0.
-5. Joint sigma + albedo reconstruction of a colored cloud: dense and uniform tree.
-(1. is the existing suite, including the dense regression.)
+4. Joint sigma + albedo reconstruction of a colored cloud: dense and uniform tree.
+(The constant-albedo path is covered by the existing suite, including the dense regression.)
 """
 
 from __future__ import annotations

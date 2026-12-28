@@ -186,7 +186,7 @@ void debug_trace_segments(
 }
 
 // ---------------------------------------------------------------------------------------------
-// Phase 2: GPU optimization on a fixed tree (docs/adaptive_grid.md, "Phase 2 contract").
+// GPU optimization (docs/adaptive_grid.md, "GPU optimization").
 // Parameters (grid_data), gradients (grid_grad) and Adam moments share one float layout.
 // ---------------------------------------------------------------------------------------------
 
@@ -317,7 +317,7 @@ void dense_write_majorant(
 }
 
 
-/// Dense majorant cell grid (docs/adaptive_grid.md, "Phase 3c addendum"); one thread per cell,
+/// Dense majorant cell grid (docs/adaptive_grid.md, "Majorants and traversal"); one thread per cell,
 /// dispatch thread_count = cell_count = C.x * C.y * C.z with C = cell_dims = ceil(grid_dims / F).
 /// Cell i = (cx * C.y + cy) * C.z + cz (z fastest):
 ///   majorant_grid[cell_offset + i] = max(0, max over channels and voxels v with
@@ -369,7 +369,7 @@ void dense_update_majorant_grid(
 }
 
 // ---------------------------------------------------------------------------------------------
-// Phase 3b: per-brick statistics for refinement (docs/adaptive_grid.md, "Phase 3a + 3b contract").
+// Per-brick statistics for refinement (docs/adaptive_grid.md, "Adaptivity").
 // ---------------------------------------------------------------------------------------------
 
 /// Threads per brick of adaptive_brick_stats (one workgroup per brick).

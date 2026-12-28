@@ -1,12 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 """Joint sigma + albedo reconstruction of a colored cloud with an adaptive tree that refines
-during training (phase 3b), compared with dense, uniform-tree and oracle-tree media.
+during training, compared with dense, uniform-tree and oracle-tree media.
 
 Media (all start from constant sigma `--init` and constant albedo `--albedo-init`):
 
 - `dense`:    dense grids at the target resolution (sigma and RGB albedo),
-- `uniform`:  a full tree, every root refined to `--max-depth` (phase 2),
-- `oracle`:   the topology of `AdaptiveVolume.from_dense(target, tol, empty_eps)` (phase 2),
+- `uniform`:  a full tree, every root refined to `--max-depth`,
+- `oracle`:   the topology of `AdaptiveVolume.from_dense(target, tol, empty_eps)`,
 - `adaptive`: a coarse start (all roots are depth-0 leaves), refined by `adapt_topology` from
   iteration `--start` every `--every` iterations up to the brick budget `--max-bricks`; at the
   end `compact()` prunes almost-empty leaves and merges smooth siblings (optionally followed by

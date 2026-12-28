@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""I/O for data from the old Mitsuba 3 project (phase 3c): Mitsuba `.vol` grids, EXR images,
+"""I/O for external Mitsuba 3 scene data: Mitsuba `.vol` grids, EXR images,
 box downsampling and cached downsampled reference images.
 
 Grid convention (Mitsuba `gridvolume`, `src/volumes/grid.cpp` / `VolumeGrid`): the file stores
@@ -11,7 +11,7 @@ clamped trilinear lookup, so `read_vol` only transposes the axes.
 int32 xres, yres, zres, int32 channels, 6 float32 bounding box (xmin, ymin, zmin, xmax, ymax, zmax),
 then xres * yres * zres * channels float32.
 
-The data root (old project, read-only) comes from env `VOLPATH_SM_POSTTRACKING` (default
+The data root (external Mitsuba scene data, read-only) comes from env `VOLPATH_SM_POSTTRACKING` (default
 `/data/PostTracking`, the docker-compose mount).
 """
 
@@ -29,7 +29,7 @@ _VOL_HEADER = struct.Struct("<3sBiiiii6f")  # 48 bytes
 
 
 def data_root(root: str | os.PathLike | None = None) -> Path:
-    """The old project's root: `root`, else env VOLPATH_SM_POSTTRACKING, else /data/PostTracking."""
+    """The Mitsuba scene data root: `root`, else env VOLPATH_SM_POSTTRACKING, else /data/PostTracking."""
     if root is not None:
         return Path(root)
     return Path(os.environ.get("VOLPATH_SM_POSTTRACKING", DEFAULT_DATA_ROOT))

@@ -1,11 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Topology adaptation of adaptive volumes during optimization (phase 3b).
+"""Topology adaptation of adaptive volumes during optimization.
 
 During training the tree only **refines**: `adapt_topology` splits the highest-scoring leaves
 (gradient EMA, see `BrickStatsTracker`) into 8 children until a brick budget is reached. At the
 end, `compact` prunes almost-empty leaves and merges sibling leaves that a coarser brick
 represents within tolerance. Both carry parameters, Adam moments and brick statistics over to the
-new topology. Normative contract: "Phase 3a + 3b contract" in docs/adaptive_grid.md.
+new topology. Design: "Adaptivity" in docs/adaptive_grid.md.
 
 The tree manipulation (`refine_volume`, `compact_volume`, `select_refinements`,
 `brick_stats_reference`, `map_bricks`) is pure NumPy; `BrickStatsTracker`, `adapt_topology`

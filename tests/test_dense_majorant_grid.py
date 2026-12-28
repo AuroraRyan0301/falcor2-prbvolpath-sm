@@ -1,6 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Phase 3c addendum: coarse majorant grid for dense volumes (docs/adaptive_grid.md,
-"Phase 3c addendum (user, 2026-12-28)").
+"""Coarse majorant grid for dense volumes (docs/adaptive_grid.md, "Majorants and traversal").
 
 1. GPU cell majorants (media_tools.slang dense_update_majorant_grid) == dense_majorant_grid_reference,
    on upload and after GPU refreshes, for non-divisible dims, RGB grids, negative / NaN voxels and

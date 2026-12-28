@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Adaptive extinction grids: a forest of octrees over a root grid, with 8^3 bricks on the leaves.
 
-Normative field definition: docs/adaptive_grid.md ("Field definition"). The NumPy reference in
+Field definition: docs/adaptive_grid.md ("Field definition"). The NumPy reference in
 this module (`eval_reference`, `accumulate_reference`, `majorants_reference`) mirrors the
 shader (`MEDIUM_TYPE_ADAPTIVE` in slang/volpath_sm/volume.slang) step by step in float32, so
 point location agrees with the GPU even on node boundaries.

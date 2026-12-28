@@ -354,7 +354,7 @@ def make_multiview_scene(
     return scene, cameras, bundle
 
 
-# ============================================================================ astronaut-rotated (phase 3c)
+# ============================================================================ converted Mitsuba scenes
 
 ASSET_DIR = Path(__file__).resolve().parents[1] / "assets" / "scenes"
 SCENE_ASSETS = {
@@ -437,7 +437,7 @@ def add_mitsuba_envmap(scene: f2.Scene, path: str | Path, scale: float = 1.0, y_
 
 @dataclass
 class MitsubaScene:
-    """Falcor2 scene converted from an old Mitsuba scene: env map light, cameras, medium
+    """Falcor2 scene converted from a Mitsuba scene: env map light, cameras, medium
     (`make_mitsuba_scene`, `make_astronaut_scene`, `make_dust_devil_scene`)."""
 
     scene: f2.Scene

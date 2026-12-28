@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Phase 2: GPU optimization on a fixed tree (docs/adaptive_grid.md, "Phase 2 contract").
+"""GPU optimization on a fixed tree (docs/adaptive_grid.md, "GPU optimization").
 
 1. Adam parity: GPUVolumeOptimizer vs the NumPy VolumeAdamOptimizer.
 2. Majorants refreshed on the GPU after optimizer steps.
