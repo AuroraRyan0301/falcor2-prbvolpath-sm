@@ -10,6 +10,7 @@ from typing import Any
 import numpy as np
 import slangpy as spy
 
+from ._fast_dispatch import FastKernel
 from .optim import GPUVolumeOptimizer
 from .volume import HeterogeneousVolume, VolumeBundle
 
@@ -115,6 +116,8 @@ class QuantizedVolumeCache:
             usage=spy.BufferUsage.unordered_access | spy.BufferUsage.shader_resource | spy.BufferUsage.copy_source,
             data=np.zeros(alb_scales_n, dtype=np.uint32),
         )
+        self._pack_fk: FastKernel | None = None
+        self._pack_gen: int = -1
         self.pack(wait=True)
 
     @property
@@ -147,43 +150,30 @@ class QuantizedVolumeCache:
         stochastic: bool = True,
         rng_seed: int = 0,
     ) -> None:
-        """Pack current FP32 volume buffers into bit-packed INT4/INT2 inside `cmd` (< 0.05 ms)."""
+        """Pack current FP32 volume buffers (sigma + optional RGB albedo) in 1 fused dispatch."""
         vol = self.bundle.volumes[self.volume_index]
-        nx, ny, nz = self.dims
-        n_threads = self.num_scale_blocks * 64
-        self._mod.pack_dense_channel_quant.dispatch(
-            thread_count=spy.uint3(n_threads, 1, 1),
-            src_data=self.bundle.grid_data_buffer,
-            dst_words=self._sigma_words,
-            dst_scales=self._sigma_scales,
-            src_offset=int(self.bundle.grid_offset(self.volume_index)),
-            dims=spy.uint3(nx, ny, nz),
-            src_channels=1,
-            channel_idx=0,
-            dst_channel_stride=1,
-            bits=int(self.bits),
-            stochastic=1 if stochastic else 0,
-            rng_seed=int(rng_seed) & 0xFFFFFFFF,
-            command_encoder=cmd,
-        )
-        if vol.has_albedo_grid:
-            a_off = int(self.bundle.albedo_offset(self.volume_index))
-            for ch in range(3):
-                self._mod.pack_dense_channel_quant.dispatch(
-                    thread_count=spy.uint3(n_threads, 1, 1),
-                    src_data=self.bundle.albedo_data_buffer,
-                    dst_words=self._albedo_words,
-                    dst_scales=self._albedo_scales,
-                    src_offset=a_off,
-                    dims=spy.uint3(nx, ny, nz),
-                    src_channels=3,
-                    channel_idx=ch,
-                    dst_channel_stride=3,
-                    bits=int(self.bits),
-                    stochastic=1 if stochastic else 0,
-                    rng_seed=(int(rng_seed) + ch * 1_000_003) & 0xFFFFFFFF,
-                    command_encoder=cmd,
-                )
+        gen = int(getattr(self.bundle, "_upload_gen", 0))
+        if self._pack_fk is None or self._pack_gen != gen:
+            nx, ny, nz = self.dims
+            fk = FastKernel.from_module(self._device, self._mod, "pack_dense_volume_quant_all", tg=(64, 1, 1))
+            fk.bind(
+                sigma_data=self.bundle.grid_data_buffer,
+                albedo_data=self.bundle.albedo_data_buffer,
+                sigma_words=self._sigma_words,
+                sigma_scales=self._sigma_scales,
+                albedo_words=self._albedo_words,
+                albedo_scales=self._albedo_scales,
+                sigma_offset=int(self.bundle.grid_offset(self.volume_index)),
+                albedo_offset=int(self.bundle.albedo_offset(self.volume_index)),
+                dims=spy.uint3(nx, ny, nz),
+                bits=int(self.bits),
+            )
+            self._pack_fk = fk
+            self._pack_gen = gen
+        ep = self._pack_fk.ep_cur
+        ep["stochastic"] = 1 if stochastic else 0
+        ep["rng_seed"] = int(rng_seed) & 0xFFFFFFFF
+        self._pack_fk.dispatch_groups(cmd, self.num_scale_blocks, 4 if vol.has_albedo_grid else 1, 1)
 
     def pack(self, *, stochastic: bool = True, rng_seed: int = 0, wait: bool = True) -> None:
         cmd = self._device.create_command_encoder()
@@ -240,6 +230,11 @@ class QuantizedGradCompressor:
         self._alb_count = int(vol.num_albedo_floats) if vol.has_albedo_grid else 0
         self._sig_words, self._sig_scales = self._alloc_packed(self._sig_count)
         self._alb_words, self._alb_scales = self._alloc_packed(max(self._alb_count, 1))
+        self._gc_gen: int = -1
+        self._fk_comp_sig: FastKernel | None = None
+        self._fk_comp_alb: FastKernel | None = None
+        self._fk_decomp_sig: FastKernel | None = None
+        self._fk_decomp_alb: FastKernel | None = None
 
     def _alloc_packed(self, count: int) -> tuple[spy.Buffer, spy.Buffer]:
         n_blocks = max((count + 63) // 64, 1)
@@ -264,59 +259,70 @@ class QuantizedGradCompressor:
             q_b += int(self._alb_words.size + self._alb_scales.size)
         return float(fp32_b) / float(max(q_b, 1))
 
-    def record_compress(self, cmd: spy.CommandEncoder, *, rng_seed: int = 0, zero_raw: bool = True) -> None:
-        """Compress FP32 voxel gradients into bit-packed INT4/INT2 with unbiased stochastic rounding."""
-        n_sig_thr = ((self._sig_count + 63) // 64) * 64
-        self._mod.compress_grad_block_sr.dispatch(
-            thread_count=spy.uint3(n_sig_thr, 1, 1),
+    def _ensure_gc_kernels(self) -> None:
+        gen = int(getattr(self.bundle, "_upload_gen", 0))
+        if self._fk_comp_sig is not None and self._gc_gen == gen:
+            return
+        self._fk_comp_sig = FastKernel.from_module(self._device, self._mod, "compress_grad_block_sr", tg=(64, 1, 1))
+        self._fk_comp_sig.bind(
             raw_grads=self.bundle.grid_grad_buffer,
             packed_grad_words=self._sig_words,
             grad_block_scales=self._sig_scales,
             offset=int(self.bundle.grid_offset(self.volume_index)),
             count=self._sig_count,
             bits=self.bits,
-            rng_seed=int(rng_seed) & 0xFFFFFFFF,
-            zero_raw=1 if zero_raw else 0,
-            command_encoder=cmd,
         )
-        if self._alb_count > 0:
-            n_alb_thr = ((self._alb_count + 63) // 64) * 64
-            self._mod.compress_grad_block_sr.dispatch(
-                thread_count=spy.uint3(n_alb_thr, 1, 1),
-                raw_grads=self.bundle.albedo_grad_buffer,
-                packed_grad_words=self._alb_words,
-                grad_block_scales=self._alb_scales,
-                offset=int(self.bundle.albedo_offset(self.volume_index)),
-                count=self._alb_count,
-                bits=self.bits,
-                rng_seed=(int(rng_seed) + 1_000_003) & 0xFFFFFFFF,
-                zero_raw=1 if zero_raw else 0,
-                command_encoder=cmd,
-            )
-
-    def record_decompress(self, cmd: spy.CommandEncoder) -> None:
-        """Decompress packed INT4/INT2 gradients back into bundle grad buffers (for testing / neural backprop)."""
-        self._mod.decompress_grad_block.dispatch(
-            thread_count=spy.uint3(self._sig_count, 1, 1),
+        self._fk_decomp_sig = FastKernel.from_module(self._device, self._mod, "decompress_grad_block", tg=(64, 1, 1))
+        self._fk_decomp_sig.bind(
             packed_grad_words=self._sig_words,
             grad_block_scales=self._sig_scales,
             out_grads=self.bundle.grid_grad_buffer,
             offset=int(self.bundle.grid_offset(self.volume_index)),
             count=self._sig_count,
             bits=self.bits,
-            command_encoder=cmd,
         )
         if self._alb_count > 0:
-            self._mod.decompress_grad_block.dispatch(
-                thread_count=spy.uint3(self._alb_count, 1, 1),
+            self._fk_comp_alb = FastKernel.from_module(self._device, self._mod, "compress_grad_block_sr", tg=(64, 1, 1))
+            self._fk_comp_alb.bind(
+                raw_grads=self.bundle.albedo_grad_buffer,
+                packed_grad_words=self._alb_words,
+                grad_block_scales=self._alb_scales,
+                offset=int(self.bundle.albedo_offset(self.volume_index)),
+                count=self._alb_count,
+                bits=self.bits,
+            )
+            self._fk_decomp_alb = FastKernel.from_module(self._device, self._mod, "decompress_grad_block", tg=(64, 1, 1))
+            self._fk_decomp_alb.bind(
                 packed_grad_words=self._alb_words,
                 grad_block_scales=self._alb_scales,
                 out_grads=self.bundle.albedo_grad_buffer,
                 offset=int(self.bundle.albedo_offset(self.volume_index)),
                 count=self._alb_count,
                 bits=self.bits,
-                command_encoder=cmd,
             )
+        self._gc_gen = gen
+
+    def record_compress(self, cmd: spy.CommandEncoder, *, rng_seed: int = 0, zero_raw: bool = True) -> None:
+        """Compress FP32 voxel gradients into bit-packed INT4/INT2 with unbiased stochastic rounding."""
+        self._ensure_gc_kernels()
+        assert self._fk_comp_sig is not None
+        ep = self._fk_comp_sig.ep_cur
+        ep["rng_seed"] = int(rng_seed) & 0xFFFFFFFF
+        ep["zero_raw"] = 1 if zero_raw else 0
+        self._fk_comp_sig.dispatch_groups(cmd, (self._sig_count + 63) // 64)
+        if self._alb_count > 0 and self._fk_comp_alb is not None:
+            ep_a = self._fk_comp_alb.ep_cur
+            ep_a["rng_seed"] = (int(rng_seed) + 1_000_003) & 0xFFFFFFFF
+            ep_a["zero_raw"] = 1 if zero_raw else 0
+            self._fk_comp_alb.dispatch_groups(cmd, (self._alb_count + 63) // 64)
+
+    def record_decompress(self, cmd: spy.CommandEncoder) -> None:
+        """Decompress packed INT4/INT2 gradients back into bundle grad buffers (for testing / neural backprop)."""
+        self._ensure_gc_kernels()
+        assert self._fk_decomp_sig is not None
+        self._fk_decomp_sig.dispatch_threads(cmd, self._sig_count)
+        if self._alb_count > 0 and self._fk_decomp_alb is not None:
+            self._fk_decomp_alb.dispatch_threads(cmd, self._alb_count)
 
     def record_quant_adam_step(
         self,

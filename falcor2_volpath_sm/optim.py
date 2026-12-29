@@ -18,6 +18,7 @@ from typing import Sequence
 import numpy as np
 import slangpy as spy
 
+from ._fast_dispatch import FastKernel
 from .media_tools import get_media_tools_module
 from .volume import VolumeBundle, _is_grid_volume
 
@@ -113,6 +114,7 @@ class GPUVolumeOptimizer:
             )
             for f in FIELDS
         }
+        self._adam_fks: dict[tuple[bool, str, int], FastKernel] = {}
 
     def reset_state(self) -> None:
         """Zero all moment buffers on the GPU and restart the step counter."""
@@ -252,31 +254,36 @@ class GPUVolumeOptimizer:
                 self.albedo_max,
             ),
         }
-        kernel = self._module.adam_step_fused_zero if zero_grad else self._module.adam_step
+        ep_name = "adam_step_fused_zero" if zero_grad else "adam_step"
         for f in FIELDS:
             params, grads, lr, lo, hi = groups[f]
             m, v = self._moments[f]
-            for _, begin, count in self._ranges[f]:
+            for idx_r, (_, begin, count) in enumerate(self._ranges[f]):
                 if count <= 0:
                     continue
-                kernel.dispatch(
-                    thread_count=spy.uint3(count, 1, 1),
-                    params=params,
-                    grads=grads,
-                    moment1=m,
-                    moment2=v,
-                    begin=int(begin),
-                    count=int(count),
-                    lr=float(lr),
-                    beta1=self.beta1,
-                    beta2=self.beta2,
-                    eps=self.eps,
-                    bias_correction1=bc1,
-                    bias_correction2=bc2,
-                    min_value=lo,
-                    max_value=hi,
-                    command_encoder=cmd,
-                )
+                kkey = (bool(zero_grad), f, idx_r)
+                fk = self._adam_fks.get(kkey)
+                if fk is None:
+                    fk = FastKernel.from_module(self._device, self._module, ep_name, tg=(64, 1, 1))
+                    fk.bind(
+                        params=params,
+                        grads=grads,
+                        moment1=m,
+                        moment2=v,
+                        begin=int(begin),
+                        count=int(count),
+                        beta1=float(self.beta1),
+                        beta2=float(self.beta2),
+                        eps=float(self.eps),
+                        min_value=float(lo),
+                        max_value=float(hi),
+                    )
+                    self._adam_fks[kkey] = fk
+                ep = fk.ep_cur
+                ep["lr"] = float(lr)
+                ep["bias_correction1"] = float(bc1)
+                ep["bias_correction2"] = float(bc2)
+                fk.dispatch_threads(cmd, int(count))
         if refresh_majorants:
             bundle.refresh_majorants(cmd, self.volume_indices)
 

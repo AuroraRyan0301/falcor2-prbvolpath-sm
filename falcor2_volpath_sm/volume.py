@@ -3,6 +3,8 @@
 
 from __future__ import annotations
 
+from ._fast_dispatch import FastKernel
+
 from dataclasses import dataclass, field
 
 import numpy as np
@@ -438,6 +440,8 @@ class VolumeBundle:
     _grid_offsets: list[int] = field(default_factory=list, init=False, repr=False)
     _node_offsets: list[int] = field(default_factory=list, init=False, repr=False)
     _total_grid_floats: int = field(default=0, init=False, repr=False)
+    _upload_gen: int = field(default=0, init=False, repr=False)
+    _maj_fk_cache: dict[Any, Any] = field(default_factory=dict, init=False, repr=False)
 
     def __post_init__(self) -> None:
         self.upload()
@@ -454,6 +458,8 @@ class VolumeBundle:
         self._grid_offsets = packed.grid_offsets
         self._node_offsets = packed.node_offsets
         self._total_grid_floats = packed.total_grid_floats
+        self._upload_gen += 1
+        self._maj_fk_cache.clear()
         self._albedo_offsets = packed.albedo_offsets
         self._total_albedo_floats = packed.total_albedo_floats
         self._majorant_offsets = packed.majorant_offsets
@@ -610,79 +616,95 @@ class VolumeBundle:
             if isinstance(vol, AdaptiveVolume):
                 self._record_adaptive_majorants(module, cmd, i)
             begin, count = self.param_range(i)
-            if count > 0:
-                module.dense_reduce_max.dispatch(
-                    thread_count=spy.uint3(count, 1, 1),
+            k_entry = self._maj_fk_cache.get(i)
+            if k_entry is None:
+                fk_red = FastKernel.from_module(self.device, module, "dense_reduce_max", tg=(64, 1, 1))
+                fk_red.bind(
                     grid_data=self._grid_data_buffer,
                     scratch=self._majorant_scratch,
                     slot=int(i),
                     begin=int(begin),
                     count=int(count),
-                    command_encoder=cmd,
                 )
-            if isinstance(vol, AdaptiveVolume):
-                # Global max node majorant = max(max(bricks), 0) * factor (no floor).
-                factor, min_majorant = float(vol.scale) * float(vol.majorant_scale), 0.0
-            else:
-                factor = float(vol.scale) * float(vol.majorant_scale)
-                min_majorant = float(vol.min_majorant)
-            module.dense_write_majorant.dispatch(
-                thread_count=spy.uint3(1, 1, 1),
-                volume_descs=self._volume_buffer,
-                scratch=self._majorant_scratch,
-                slot=int(i),
-                volume_index=int(i),
-                factor=factor,
-                min_majorant=min_majorant,
-                command_encoder=cmd,
-            )
-            if isinstance(vol, HeterogeneousVolume) and vol.majorant_cell_factor > 0:
-                nx, ny, nz = vol.dims
-                cx, cy, cz = vol.majorant_cell_dims
-                module.dense_update_majorant_grid.dispatch(
-                    thread_count=spy.uint3(vol.num_majorant_cells, 1, 1),
-                    grid_data=self._grid_data_buffer,
-                    majorant_grid=self._majorant_grid_buffer,
-                    grid_offset=int(begin),
-                    grid_dims=spy.uint3(nx, ny, nz),
-                    channels=int(vol.channels),
-                    cell_factor=int(vol.majorant_cell_factor),
-                    cell_dims=spy.uint3(cx, cy, cz),
-                    cell_offset=int(self._majorant_offsets[i]),
-                    cell_count=int(vol.num_majorant_cells),
-                    majorant_factor=float(np.float32(float(vol.scale) * float(vol.majorant_scale))),
-                    command_encoder=cmd,
+                if isinstance(vol, AdaptiveVolume):
+                    factor, min_majorant = float(vol.scale) * float(vol.majorant_scale), 0.0
+                else:
+                    factor = float(vol.scale) * float(vol.majorant_scale)
+                    min_majorant = float(vol.min_majorant)
+                fk_wr = FastKernel.from_module(self.device, module, "dense_write_majorant", tg=(64, 1, 1))
+                fk_wr.bind(
+                    volume_descs=self._volume_buffer,
+                    scratch=self._majorant_scratch,
+                    slot=int(i),
+                    volume_index=int(i),
+                    factor=factor,
+                    min_majorant=min_majorant,
                 )
+                fk_grid = None
+                n_cells = 0
+                if isinstance(vol, HeterogeneousVolume) and vol.majorant_cell_factor > 0:
+                    nx, ny, nz = vol.dims
+                    cx, cy, cz = vol.majorant_cell_dims
+                    n_cells = int(vol.num_majorant_cells)
+                    fk_grid = FastKernel.from_module(self.device, module, "dense_update_majorant_grid", tg=(64, 1, 1))
+                    fk_grid.bind(
+                        grid_data=self._grid_data_buffer,
+                        majorant_grid=self._majorant_grid_buffer,
+                        grid_offset=int(begin),
+                        grid_dims=spy.uint3(nx, ny, nz),
+                        channels=int(vol.channels),
+                        cell_factor=int(vol.majorant_cell_factor),
+                        cell_dims=spy.uint3(cx, cy, cz),
+                        cell_offset=int(self._majorant_offsets[i]),
+                        cell_count=n_cells,
+                        majorant_factor=float(np.float32(float(vol.scale) * float(vol.majorant_scale))),
+                    )
+                k_entry = (fk_red, fk_wr, fk_grid, int(count), n_cells)
+                self._maj_fk_cache[i] = k_entry
+            fk_red, fk_wr, fk_grid, cnt_i, n_cells = k_entry
+            if cnt_i > 0:
+                fk_red.dispatch_threads(cmd, cnt_i)
+            fk_wr.dispatch_groups(cmd, 1)
+            if fk_grid is not None and n_cells > 0:
+                fk_grid.dispatch_threads(cmd, n_cells)
         if own:
             self.device.submit_command_buffer(cmd.finish())
             self.device.wait()
 
     def _record_adaptive_majorants(self, module, cmd: spy.CommandEncoder, i: int) -> None:
         """Record the node majorant kernels of adaptive volume i: leaves, then interior levels."""
-        vol = self.volumes[i]
-        base = self._node_offsets[i]
-        module.adaptive_update_leaf_majorants.dispatch(
-            thread_count=spy.uint3(vol.num_nodes, 1, 1),
-            nodes=self._nodes_buffer,
-            grid_data=self._grid_data_buffer,
-            node_begin=int(base),
-            node_count=int(vol.num_nodes),
-            brick_offset=int(self._grid_offsets[i]),
-            channels=int(vol.channels),
-            majorant_factor=float(vol.scale) * float(vol.majorant_scale),
-            command_encoder=cmd,
-        )
-        offs = vol.level_offsets
-        # Level d can hold interior nodes only if level d + 1 exists.
-        for d in range(len(offs) - 3, -1, -1):
-            count = offs[d + 1] - offs[d]
-            module.adaptive_update_interior_majorants.dispatch(
-                thread_count=spy.uint3(count, 1, 1),
+        akey = ("adapt", i)
+        cached = self._maj_fk_cache.get(akey)
+        if cached is None:
+            vol = self.volumes[i]
+            base = self._node_offsets[i]
+            fk_leaf = FastKernel.from_module(self.device, module, "adaptive_update_leaf_majorants", tg=(64, 1, 1))
+            fk_leaf.bind(
                 nodes=self._nodes_buffer,
-                node_begin=int(base + offs[d]),
-                node_count=int(count),
-                command_encoder=cmd,
+                grid_data=self._grid_data_buffer,
+                node_begin=int(base),
+                node_count=int(vol.num_nodes),
+                brick_offset=int(self._grid_offsets[i]),
+                channels=int(vol.channels),
+                majorant_factor=float(vol.scale) * float(vol.majorant_scale),
             )
+            offs = vol.level_offsets
+            int_k = []
+            for d in range(len(offs) - 3, -1, -1):
+                count = int(offs[d + 1] - offs[d])
+                fk_int = FastKernel.from_module(self.device, module, "adaptive_update_interior_majorants", tg=(64, 1, 1))
+                fk_int.bind(
+                    nodes=self._nodes_buffer,
+                    node_begin=int(base + offs[d]),
+                    node_count=count,
+                )
+                int_k.append((fk_int, count))
+            cached = (fk_leaf, int(vol.num_nodes), int_k)
+            self._maj_fk_cache[akey] = cached
+        fk_leaf, n_nodes, int_k = cached
+        fk_leaf.dispatch_threads(cmd, n_nodes)
+        for fk_int, cnt in int_k:
+            fk_int.dispatch_threads(cmd, cnt)
 
     def update_grid(self, volume_index: int, new_grid: np.ndarray) -> None:
         """Update a heterogeneous volume's extinction grid and refresh GPU buffers."""

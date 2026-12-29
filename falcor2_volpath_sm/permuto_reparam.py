@@ -20,6 +20,7 @@ from typing import Any
 import numpy as np
 import slangpy as spy
 
+from ._fast_dispatch import FastKernel
 from .adaptive import AdaptiveVolume
 from .volume import HeterogeneousVolume, VolumeBundle
 
@@ -59,6 +60,8 @@ class PermutoReparamConfig:
     quant_bits: int = 0              # 0 = FP32, 4 = INT4 STE, 2 = INT2 STE
     quant_scale: float = 0.05
     seed: int = 42
+    compact_backward: bool = True   # Compact non-zero voxel grads + indirect Warp-GEMM (100% exact, 100% SIMD fill)
+    use_coopmat: bool = False       # Optional VK_KHR_cooperative_matrix Tensor Cores (FP16xFP16->FP32 + dynamic scaling; best for wider MLPs)
 
 
 def _inv_softplus(y: float) -> float:
@@ -93,6 +96,14 @@ class PermutoMLPReparam:
 
         self._mod = spy.Module.load_from_file(self._device, "volpath_sm/permuto_mlp.slang")
         self._tools = spy.Module.load_from_file(self._device, "volpath_sm/media_tools.slang")
+        has_cm = False
+        if bool(self.config.use_coopmat) and hasattr(spy, "Feature") and hasattr(spy.Feature, "cooperative_matrix"):
+            try:
+                has_cm = bool(self._device.has_feature(spy.Feature.cooperative_matrix))
+            except Exception:
+                has_cm = False
+        self._use_coopmat: bool = has_cm and bool(self.config.compact_backward)
+        self._cm_mod = spy.Module.load_from_file(self._device, "volpath_sm/permuto_mlp_coopmat.slang") if self._use_coopmat else None
 
         rng = np.random.default_rng(self.config.seed)
 
@@ -168,6 +179,47 @@ class PermutoMLPReparam:
         self._brick_boe_buf: spy.Buffer | None = None
         self._brick_boe_gen: int = -1
         self.t: int = 0
+        # Pre-linked FastKernels + cached Root ShaderObjects
+        self._fk_tbl_adam = FastKernel.from_module(self._device, self._tools, 'adam_step_fused_zero', tg=(64, 1, 1))
+        self._fk_tbl_adam.bind(
+            params=self._table_buf, grads=self._table_grad_buf,
+            moment1=self._table_m1_buf, moment2=self._table_m2_buf,
+            begin=0, count=int(self.table_floats),
+            beta1=float(self.config.beta1), beta2=float(self.config.beta2), eps=float(self.config.eps),
+        )
+        self._fk_mlp_adam = FastKernel.from_module(self._device, self._tools, 'adam_step_fused_zero', tg=(64, 1, 1))
+        self._fk_mlp_adam.bind(
+            params=self._mlp_buf, grads=self._mlp_grad_buf,
+            moment1=self._mlp_m1_buf, moment2=self._mlp_m2_buf,
+            begin=0, count=int(TOTAL_MLP_FLOATS),
+            beta1=float(self.config.beta1), beta2=float(self.config.beta2), eps=float(self.config.eps),
+            min_value=-10.0, max_value=10.0,
+        )
+        self._fk_mlp_muon: FastKernel | None = None
+        self._fk_mat: FastKernel | None = None
+        self._fk_bwd: FastKernel | None = None
+        self._fk_compact: FastKernel | None = None
+        self._fk_vol_key: Any = None
+        self._compact_vox_buf: spy.Buffer | None = None
+        self._compact_vox_cap: int = 0
+        self._compact_cnt_buf = self._device.create_buffer(
+            size=16, struct_size=4,
+            usage=spy.BufferUsage.unordered_access | spy.BufferUsage.shader_resource,
+            data=np.zeros(4, dtype=np.uint32),
+        )
+        self._compact_ind_buf = self._device.create_buffer(
+            size=16, struct_size=4,
+            usage=spy.BufferUsage.unordered_access | spy.BufferUsage.indirect_argument,
+            data=np.zeros(4, dtype=np.uint32),
+        )
+        self._fk_clr_cnt = FastKernel.from_module(self._device, self._mod, 'clear_permuto_compact_counter', tg=(1, 1, 1))
+        self._fk_clr_cnt.bind(counter=self._compact_cnt_buf)
+        self._fk_prep_ind = FastKernel.from_module(self._device, self._mod, 'prepare_permuto_bwd_indirect', tg=(1, 1, 1))
+        self._fk_prep_ind.bind(counter=self._compact_cnt_buf, indirect_args=self._compact_ind_buf, max_groups=4096)
+        if self._use_coopmat and self._cm_mod is not None:
+            self._fk_bwd_ind = FastKernel.from_module(self._device, self._cm_mod, 'permuto_backward_compact_coopmat_indirect', tg=(32, 1, 1))
+        else:
+            self._fk_bwd_ind = FastKernel.from_module(self._device, self._mod, 'permuto_backward_compact_indirect', tg=(32, 1, 1))
 
         # Materialize initial volume onto GPU immediately
         self.materialize(wait=True)
@@ -223,6 +275,144 @@ class PermutoMLPReparam:
             "rng_seed": int(rng_seed) & 0xFFFFFFFF,
         }
 
+    def _ensure_vol_kernels(self) -> tuple[FastKernel, FastKernel, FastKernel, int, int]:
+        vol = self.bundle.volumes[self.volume_index]
+        gen = int(getattr(self.bundle, "_upload_gen", 0))
+        if isinstance(vol, AdaptiveVolume):
+            boe = self._ensure_adaptive_brick_bounds()
+            key = ("adapt", id(self.bundle), gen, self.volume_index, int(vol.num_bricks), id(boe))
+            n_vox = int(vol.num_bricks) * 512
+        elif isinstance(vol, HeterogeneousVolume):
+            boe = None
+            dims = vol.dims
+            key = ("dense", id(self.bundle), gen, self.volume_index, dims)
+            n_vox = int(dims[0] * dims[1] * dims[2])
+        else:
+            raise TypeError(f"Unsupported volume type for PermutoMLPReparam: {type(vol)}")
+
+        num_groups = min(4096, (n_vox + 31) // 32) if n_vox > 0 else 0
+        if self._fk_vol_key == key and self._fk_mat is not None and self._fk_bwd is not None and self._fk_compact is not None:
+            return self._fk_mat, self._fk_bwd, self._fk_compact, n_vox, num_groups
+
+        # Ensure compact active-voxel buffer fits up to n_vox (32B per CompactVoxGrad)
+        need_cap = max(n_vox, 1)
+        if self._compact_vox_buf is None or self._compact_vox_cap < need_cap:
+            self._compact_vox_buf = self._device.create_buffer(
+                size=need_cap * 32,
+                struct_size=32,
+                usage=spy.BufferUsage.unordered_access | spy.BufferUsage.shader_resource,
+            )
+            self._compact_vox_cap = need_cap
+            self._fk_bwd_ind.bind(
+                level_descs=self._level_descs_buf,
+                table=self._table_buf,
+                mlp_params=self._mlp_buf,
+                active_voxels=self._compact_vox_buf,
+                counter=self._compact_cnt_buf,
+                table_grads=self._table_grad_buf,
+                mlp_grads=self._mlp_grad_buf,
+            )
+        self._fk_prep_ind.ep_cur["max_active"] = int(self._compact_vox_cap)
+
+        if isinstance(vol, HeterogeneousVolume):
+            dims = vol.dims
+            if self._use_coopmat and self._cm_mod is not None:
+                fk_m = FastKernel.from_module(self._device, self._cm_mod, "permuto_materialize_dense_coopmat", tg=(32, 1, 1))
+            else:
+                fk_m = FastKernel.from_module(self._device, self._mod, "permuto_materialize_dense", tg=(128, 1, 1))
+            fk_m.bind(
+                level_descs=self._level_descs_buf,
+                table=self._table_buf,
+                mlp_params=self._mlp_buf,
+                grid_data=self.bundle.grid_data_buffer,
+                albedo_data=self.bundle.albedo_data_buffer,
+                grid_offset=int(self.bundle.grid_offset(self.volume_index)),
+                albedo_offset=int(self.bundle.albedo_offset(self.volume_index)),
+                dims=spy.uint3(dims[0], dims[1], dims[2]),
+                sigma_channels=int(vol.channels),
+            )
+            fk_b = FastKernel.from_module(self._device, self._mod, "permuto_backward_dense", tg=(32, 1, 1))
+            fk_b.bind(
+                level_descs=self._level_descs_buf,
+                table=self._table_buf,
+                mlp_params=self._mlp_buf,
+                grid_grad=self.bundle.grid_grad_buffer,
+                albedo_grad=self.bundle.albedo_grad_buffer,
+                table_grads=self._table_grad_buf,
+                mlp_grads=self._mlp_grad_buf,
+                grid_offset=int(self.bundle.grid_offset(self.volume_index)),
+                albedo_offset=int(self.bundle.albedo_offset(self.volume_index)),
+                dims=spy.uint3(dims[0], dims[1], dims[2]),
+                sigma_channels=int(vol.channels),
+                num_groups=int(num_groups),
+            )
+            fk_c = FastKernel.from_module(self._device, self._mod, "compact_grad_voxels_dense", tg=(128, 1, 1))
+            fk_c.bind(
+                grid_grad=self.bundle.grid_grad_buffer,
+                albedo_grad=self.bundle.albedo_grad_buffer,
+                out_active=self._compact_vox_buf,
+                counter=self._compact_cnt_buf,
+                grid_offset=int(self.bundle.grid_offset(self.volume_index)),
+                albedo_offset=int(self.bundle.albedo_offset(self.volume_index)),
+                dims=spy.uint3(dims[0], dims[1], dims[2]),
+                sigma_channels=int(vol.channels),
+                has_albedo=1 if vol.has_albedo_grid else 0,
+                max_active=int(self._compact_vox_cap),
+            )
+        else:
+            assert boe is not None
+            if self._use_coopmat and self._cm_mod is not None:
+                fk_m = FastKernel.from_module(self._device, self._cm_mod, "permuto_materialize_adaptive_coopmat", tg=(32, 1, 1))
+            else:
+                fk_m = FastKernel.from_module(self._device, self._mod, "permuto_materialize_adaptive", tg=(128, 1, 1))
+            fk_m.bind(
+                level_descs=self._level_descs_buf,
+                table=self._table_buf,
+                mlp_params=self._mlp_buf,
+                brick_origin_edge=boe,
+                grid_data=self.bundle.grid_data_buffer,
+                albedo_data=self.bundle.albedo_data_buffer,
+                brick_offset=int(self.bundle.grid_offset(self.volume_index)),
+                albedo_offset=int(self.bundle.albedo_offset(self.volume_index)),
+                n_bricks=int(vol.num_bricks),
+                sigma_channels=int(vol.channels),
+            )
+            fk_b = FastKernel.from_module(self._device, self._mod, "permuto_backward_adaptive", tg=(32, 1, 1))
+            fk_b.bind(
+                level_descs=self._level_descs_buf,
+                table=self._table_buf,
+                mlp_params=self._mlp_buf,
+                brick_origin_edge=boe,
+                grid_grad=self.bundle.grid_grad_buffer,
+                albedo_grad=self.bundle.albedo_grad_buffer,
+                table_grads=self._table_grad_buf,
+                mlp_grads=self._mlp_grad_buf,
+                brick_offset=int(self.bundle.grid_offset(self.volume_index)),
+                albedo_offset=int(self.bundle.albedo_offset(self.volume_index)),
+                n_bricks=int(vol.num_bricks),
+                sigma_channels=int(vol.channels),
+                num_groups=int(num_groups),
+            )
+            fk_c = FastKernel.from_module(self._device, self._mod, "compact_grad_voxels_adaptive", tg=(128, 1, 1))
+            fk_c.bind(
+                brick_origin_edge=boe,
+                grid_grad=self.bundle.grid_grad_buffer,
+                albedo_grad=self.bundle.albedo_grad_buffer,
+                out_active=self._compact_vox_buf,
+                counter=self._compact_cnt_buf,
+                brick_offset=int(self.bundle.grid_offset(self.volume_index)),
+                albedo_offset=int(self.bundle.albedo_offset(self.volume_index)),
+                n_bricks=int(vol.num_bricks),
+                sigma_channels=int(vol.channels),
+                has_albedo=1 if vol.has_albedo_grid else 0,
+                max_active=int(self._compact_vox_cap),
+            )
+        self._fk_mat = fk_m
+        self._fk_bwd = fk_b
+        self._fk_compact = fk_c
+        self._fk_vol_key = key
+        return fk_m, fk_b, fk_c, n_vox, num_groups
+
     def record_materialize(
         self,
         cmd: spy.CommandEncoder,
@@ -234,50 +424,13 @@ class PermutoMLPReparam:
         rng_seed: int = 0,
     ) -> None:
         """Record forward materialization Permuto+MLP -> VolumeBundle into `cmd`."""
-        vol = self.bundle.volumes[self.volume_index]
-        cfg_d = self._cfg_dict(
-            active_levels=active_levels, quant_bits=quant_bits,
-            quant_scale=quant_scale, rng_seed=rng_seed,
-        )
-        if isinstance(vol, HeterogeneousVolume):
-            dims = vol.dims
-            n_vox = dims[0] * dims[1] * dims[2]
-            self._mod.permuto_materialize_dense.dispatch(
-                thread_count=spy.uint3(n_vox, 1, 1),
-                cfg=cfg_d,
-                level_descs=self._level_descs_buf,
-                table=self._table_buf,
-                mlp_params=self._mlp_buf,
-                grid_data=self.bundle.grid_data_buffer,
-                albedo_data=self.bundle.albedo_data_buffer,
-                grid_offset=int(self.bundle.grid_offset(self.volume_index)),
-                albedo_offset=int(self.bundle.albedo_offset(self.volume_index)),
-                dims=spy.uint3(dims[0], dims[1], dims[2]),
-                sigma_channels=int(vol.channels),
-                command_encoder=cmd,
+        fk_m, _, _, n_vox, _ = self._ensure_vol_kernels()
+        if n_vox > 0:
+            fk_m.ep_cur["cfg"] = self._cfg_dict(
+                active_levels=active_levels, quant_bits=quant_bits,
+                quant_scale=quant_scale, rng_seed=rng_seed,
             )
-        elif isinstance(vol, AdaptiveVolume):
-            boe = self._ensure_adaptive_brick_bounds()
-            n_vox = vol.num_bricks * 512
-            if n_vox > 0:
-                self._mod.permuto_materialize_adaptive.dispatch(
-                    thread_count=spy.uint3(n_vox, 1, 1),
-                    cfg=cfg_d,
-                    level_descs=self._level_descs_buf,
-                    table=self._table_buf,
-                    mlp_params=self._mlp_buf,
-                    brick_origin_edge=boe,
-                    grid_data=self.bundle.grid_data_buffer,
-                    albedo_data=self.bundle.albedo_data_buffer,
-                    brick_offset=int(self.bundle.grid_offset(self.volume_index)),
-                    albedo_offset=int(self.bundle.albedo_offset(self.volume_index)),
-                    n_bricks=int(vol.num_bricks),
-                    sigma_channels=int(vol.channels),
-                    command_encoder=cmd,
-                )
-        else:
-            raise TypeError(f"Unsupported volume type for PermutoMLPReparam: {type(vol)}")
-
+            fk_m.dispatch_threads(cmd, n_vox)
         if refresh_majorants:
             self.bundle.refresh_majorants(cmd, [self.volume_index])
 
@@ -299,59 +452,27 @@ class PermutoMLPReparam:
         rng_seed: int = 0,
     ) -> None:
         """Backpropagate `bundle.grid_grad` & `albedo_grad` into `table_grads` & `mlp_grads`."""
-        vol = self.bundle.volumes[self.volume_index]
+        _, fk_b, fk_c, n_vox, num_groups = self._ensure_vol_kernels()
+        if n_vox <= 0:
+            return
         cfg_d = self._cfg_dict(
             active_levels=active_levels, quant_bits=quant_bits,
             quant_scale=quant_scale, rng_seed=rng_seed,
         )
-        if isinstance(vol, HeterogeneousVolume):
-            dims = vol.dims
-            n_vox = dims[0] * dims[1] * dims[2]
-            num_groups = min(1024, (n_vox + 31) // 32)
-            self._mod.permuto_backward_dense.dispatch(
-                thread_count=spy.uint3(num_groups * 32, 1, 1),
-                cfg=cfg_d,
-                level_descs=self._level_descs_buf,
-                table=self._table_buf,
-                mlp_params=self._mlp_buf,
-                grid_grad=self.bundle.grid_grad_buffer,
-                albedo_grad=self.bundle.albedo_grad_buffer,
-                table_grads=self._table_grad_buf,
-                mlp_grads=self._mlp_grad_buf,
-                grid_offset=int(self.bundle.grid_offset(self.volume_index)),
-                albedo_offset=int(self.bundle.albedo_offset(self.volume_index)),
-                dims=spy.uint3(dims[0], dims[1], dims[2]),
-                sigma_channels=int(vol.channels),
-                zero_voxel_grad=1 if zero_voxel_grad else 0,
-                num_groups=int(num_groups),
-                command_encoder=cmd,
-            )
-        elif isinstance(vol, AdaptiveVolume):
-            boe = self._ensure_adaptive_brick_bounds()
-            n_vox = vol.num_bricks * 512
-            if n_vox > 0:
-                num_groups = min(1024, (n_vox + 31) // 32)
-                self._mod.permuto_backward_adaptive.dispatch(
-                    thread_count=spy.uint3(num_groups * 32, 1, 1),
-                    cfg=cfg_d,
-                    level_descs=self._level_descs_buf,
-                    table=self._table_buf,
-                    mlp_params=self._mlp_buf,
-                    brick_origin_edge=boe,
-                    grid_grad=self.bundle.grid_grad_buffer,
-                    albedo_grad=self.bundle.albedo_grad_buffer,
-                    table_grads=self._table_grad_buf,
-                    mlp_grads=self._mlp_grad_buf,
-                    brick_offset=int(self.bundle.grid_offset(self.volume_index)),
-                    albedo_offset=int(self.bundle.albedo_offset(self.volume_index)),
-                    n_bricks=int(vol.num_bricks),
-                    sigma_channels=int(vol.channels),
-                    zero_voxel_grad=1 if zero_voxel_grad else 0,
-                    num_groups=int(num_groups),
-                    command_encoder=cmd,
-                )
+        if self.config.compact_backward:
+            self._fk_clr_cnt.dispatch_groups(cmd, 1)
+            fk_c.ep_cur["zero_voxel_grad"] = 1 if zero_voxel_grad else 0
+            fk_c.dispatch_threads(cmd, n_vox)
+            self._fk_prep_ind.dispatch_groups(cmd, 1)
+            cmd.set_buffer_state(self._compact_ind_buf, spy.ResourceState.indirect_argument)
+            self._fk_bwd_ind.ep_cur["cfg"] = cfg_d
+            self._fk_bwd_ind.dispatch_indirect(cmd, self._compact_ind_buf, 0)
+            cmd.set_buffer_state(self._compact_ind_buf, spy.ResourceState.unordered_access)
         else:
-            raise TypeError(f"Unsupported volume type for PermutoMLPReparam: {type(vol)}")
+            ep = fk_b.ep_cur
+            ep["cfg"] = cfg_d
+            ep["zero_voxel_grad"] = 1 if zero_voxel_grad else 0
+            fk_b.dispatch_groups(cmd, num_groups)
 
     def record_step(
         self,
@@ -366,7 +487,7 @@ class PermutoMLPReparam:
     ) -> None:
         """Complete zero-bubble neural step inside `cmd`:
         1. Backprop voxel grads -> Permuto table & MLP grads (zeroing voxel grads in-place)
-        2. Fused Adam+zero_grad on Permuto table & MLP weights
+        2. Fused Adam+zero_grad on Permuto table & fused 1-dispatch Muon/Adam on MLP weights
         3. Materialize updated Permuto+MLP -> VolumeBundle + refresh majorants!
         """
         self.record_backward(
@@ -376,11 +497,9 @@ class PermutoMLPReparam:
         )
         self.t += 1
         cfg = self.config
-        bc1 = 1.0 - cfg.beta1**self.t
-        bc2 = 1.0 - cfg.beta2**self.t
+        bc1 = float(1.0 - cfg.beta1**self.t)
+        bc2 = float(1.0 - cfg.beta2**self.t)
 
-        # QAT range clamp: keep master FP32 table weights strictly inside representable [-qmax*s, +qmax*s]
-        # so switching quant_bits (e.g. INT4 -> FP32) is 100% seamless with zero loss jump!
         qb = int(cfg.quant_bits if quant_bits is None else quant_bits)
         qs = float(cfg.quant_scale if quant_scale is None else quant_scale)
         if qb != 0:
@@ -388,96 +507,48 @@ class PermutoMLPReparam:
             tbl_bound = max(qmax * qs, 1e-3)
         else:
             tbl_bound = 10.0
-        # Adam on Permutohedral table (with fused zero_grad!)
-        self._tools.adam_step_fused_zero.dispatch(
-            thread_count=spy.uint3(self.table_floats, 1, 1),
-            params=self._table_buf,
-            grads=self._table_grad_buf,
-            moment1=self._table_m1_buf,
-            moment2=self._table_m2_buf,
-            begin=0,
-            count=int(self.table_floats),
-            lr=float(cfg.table_lr * lr_scale),
-            beta1=cfg.beta1,
-            beta2=cfg.beta2,
-            eps=cfg.eps,
-            bias_correction1=bc1,
-            bias_correction2=bc2,
-            min_value=-tbl_bound,
-            max_value=tbl_bound,
-            command_encoder=cmd,
-        )
-        # MLP optimizer: Adam (default) or GPU 5-step Newton-Schulz Muon on 2D matrices + Adam on biases
+
+        # Adam on Permutohedral table (pre-linked FastKernel, fused zero_grad)
+        ep_t = self._fk_tbl_adam.ep_cur
+        ep_t["lr"] = float(cfg.table_lr * lr_scale)
+        ep_t["bias_correction1"] = bc1
+        ep_t["bias_correction2"] = bc2
+        ep_t["min_value"] = float(-tbl_bound)
+        ep_t["max_value"] = float(tbl_bound)
+        self._fk_tbl_adam.dispatch_threads(cmd, self.table_floats)
+
+        # MLP optimizer: 1-dispatch 4-CTA fused Muon+Adam OR 1-dispatch Adam
         if cfg.mlp_optimizer in ("muon", "muon_all"):
-            # Offsets in permuto_mlp.slang: W1[0:512]=(16x32), B1[512:544], W2[544:1568]=(32x32), B2[1568:1600], W3[1600:1728]=(32x4), B3[1728:1732]
-            muon_mats = [(0, 16, 32), (544, 32, 32)]
-            adam_spans = [(512, 32), (1568, 32)]
-            if cfg.mlp_optimizer == "muon_all":
-                muon_mats.append((1600, 32, 4))
-                adam_spans.append((1728, 4))
-            else:
-                adam_spans.append((1600, 132)) # W3 + B3 on Adam
-            for off, rows, cols in muon_mats:
-                # Moonlight / Jordan RMS-matched step scale: 0.2 * sqrt(max(M, N))
-                step_scale = float(0.2 * math.sqrt(max(rows, cols)))
-                self._tools.muon_matrix_step_fused_zero.dispatch(
-                    thread_count=spy.uint3(32, 1, 1),
-                    params=self._mlp_buf,
-                    grads=self._mlp_grad_buf,
-                    moment=self._mlp_m1_buf,
-                    offset=int(off),
-                    rows=int(rows),
-                    cols=int(cols),
-                    lr=float(cfg.muon_lr * lr_scale),
-                    beta=float(cfg.muon_beta),
-                    step_scale=step_scale,
-                    weight_decay=0.0,
-                    nesterov=1,
-                    ns_steps=int(cfg.muon_ns_steps),
-                    min_value=-10.0,
-                    max_value=10.0,
-                    command_encoder=cmd,
-                )
-            for off, cnt in adam_spans:
-                self._tools.adam_step_fused_zero.dispatch(
-                    thread_count=spy.uint3(cnt, 1, 1),
+            if self._fk_mlp_muon is None:
+                fk_mu = FastKernel.from_module(self._device, self._tools, "muon_mlp_2x32_step_fused_zero", tg=(32, 1, 1))
+                fk_mu.bind(
                     params=self._mlp_buf,
                     grads=self._mlp_grad_buf,
                     moment1=self._mlp_m1_buf,
                     moment2=self._mlp_m2_buf,
-                    begin=int(off),
-                    count=int(cnt),
-                    lr=float(cfg.mlp_lr * lr_scale),
-                    beta1=cfg.beta1,
-                    beta2=cfg.beta2,
-                    eps=cfg.eps,
-                    bias_correction1=bc1,
-                    bias_correction2=bc2,
+                    muon_beta=float(cfg.muon_beta),
+                    ns_steps=int(cfg.muon_ns_steps),
+                    beta1=float(cfg.beta1),
+                    beta2=float(cfg.beta2),
+                    eps=float(cfg.eps),
                     min_value=-10.0,
                     max_value=10.0,
-                    command_encoder=cmd,
                 )
+                self._fk_mlp_muon = fk_mu
+            ep_m = self._fk_mlp_muon.ep_cur
+            ep_m["muon_lr"] = float(cfg.muon_lr * lr_scale)
+            ep_m["muon_all"] = 1 if cfg.mlp_optimizer == "muon_all" else 0
+            ep_m["mlp_lr"] = float(cfg.mlp_lr * lr_scale)
+            ep_m["bias_correction1"] = bc1
+            ep_m["bias_correction2"] = bc2
+            self._fk_mlp_muon.dispatch_groups(cmd, 4)
         else:
-            # Adam on 2x32 MLP weights (with fused zero_grad!)
-            self._tools.adam_step_fused_zero.dispatch(
-                thread_count=spy.uint3(TOTAL_MLP_FLOATS, 1, 1),
-                params=self._mlp_buf,
-                grads=self._mlp_grad_buf,
-                moment1=self._mlp_m1_buf,
-                moment2=self._mlp_m2_buf,
-                begin=0,
-                count=int(TOTAL_MLP_FLOATS),
-                lr=float(cfg.mlp_lr * lr_scale),
-                beta1=cfg.beta1,
-                beta2=cfg.beta2,
-                eps=cfg.eps,
-                bias_correction1=bc1,
-                bias_correction2=bc2,
-                min_value=-10.0,
-                max_value=10.0,
-                command_encoder=cmd,
-            )
-        # Materialize updated neural volume onto voxel grid + refresh majorants
+            ep_a = self._fk_mlp_adam.ep_cur
+            ep_a["lr"] = float(cfg.mlp_lr * lr_scale)
+            ep_a["bias_correction1"] = bc1
+            ep_a["bias_correction2"] = bc2
+            self._fk_mlp_adam.dispatch_threads(cmd, TOTAL_MLP_FLOATS)
+
         self.record_materialize(
             cmd, refresh_majorants=refresh_majorants,
             active_levels=active_levels, quant_bits=quant_bits,

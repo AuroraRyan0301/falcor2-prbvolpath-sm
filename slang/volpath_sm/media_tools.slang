@@ -723,3 +723,203 @@ void muon_matrix_step_fused_zero(
         }
     }
 }
+
+/// Fused 4-CTA parallel optimizer for the 2x32 Permuto-MLP (1,732 floats total):
+///   - CTA 0 (gid.x == 0): W1 [0..512)     (16x32) via 5-step quintic Newton-Schulz Muon
+///   - CTA 1 (gid.x == 1): W2 [544..1568)  (32x32) via 5-step quintic Newton-Schulz Muon
+///   - CTA 2 (gid.x == 2): W3 [1600..1728) (32x4)  via Muon if muon_all != 0 else Adam
+///   - CTA 3 (gid.x == 3): B1 [512..544) + B2 [1568..1600) + B3 [1728..1732) via Adam
+/// Replaces 5-6 sequential dispatches with 1 parallel dispatch + fused zero_grad!
+[shader("compute")]
+[numthreads(32, 1, 1)]
+void muon_mlp_2x32_step_fused_zero(
+    uint3 gid : SV_GroupID,
+    uint3 gtid : SV_GroupThreadID,
+    RWStructuredBuffer<float> params,
+    RWByteAddressBuffer grads,
+    RWStructuredBuffer<float> moment1,
+    RWStructuredBuffer<float> moment2,
+    uniform float muon_lr,
+    uniform float muon_beta,
+    uniform uint muon_all,
+    uniform uint ns_steps,
+    uniform float mlp_lr,
+    uniform float beta1,
+    uniform float beta2,
+    uniform float eps,
+    uniform float bias_correction1,
+    uniform float bias_correction2,
+    uniform float min_value,
+    uniform float max_value
+)
+{
+    uint lane = gtid.x;
+    uint cta = gid.x;
+
+    // CTA 3: Adam on biases B1[512:544], B2[1568:1600], B3[1728:1732]
+    if (cta == 3u) {
+        // B1 (32 floats)
+        {
+            uint idx = 512u + lane;
+            float g = asfloat(grads.Load(idx * 4u));
+            grads.Store(idx * 4u, 0u);
+            if (!isfinite(g)) g = 0.0;
+            float m = beta1 * moment1[idx] + (1.0 - beta1) * g;
+            float v = beta2 * moment2[idx] + (1.0 - beta2) * g * g;
+            moment1[idx] = m;
+            moment2[idx] = v;
+            float step = (m / bias_correction1) / (sqrt(v / bias_correction2) + eps);
+            params[idx] = clamp(params[idx] - mlp_lr * step, min_value, max_value);
+        }
+        // B2 (32 floats)
+        {
+            uint idx = 1568u + lane;
+            float g = asfloat(grads.Load(idx * 4u));
+            grads.Store(idx * 4u, 0u);
+            if (!isfinite(g)) g = 0.0;
+            float m = beta1 * moment1[idx] + (1.0 - beta1) * g;
+            float v = beta2 * moment2[idx] + (1.0 - beta2) * g * g;
+            moment1[idx] = m;
+            moment2[idx] = v;
+            float step = (m / bias_correction1) / (sqrt(v / bias_correction2) + eps);
+            params[idx] = clamp(params[idx] - mlp_lr * step, min_value, max_value);
+        }
+        // B3 (4 floats)
+        if (lane < 4u) {
+            uint idx = 1728u + lane;
+            float g = asfloat(grads.Load(idx * 4u));
+            grads.Store(idx * 4u, 0u);
+            if (!isfinite(g)) g = 0.0;
+            float m = beta1 * moment1[idx] + (1.0 - beta1) * g;
+            float v = beta2 * moment2[idx] + (1.0 - beta2) * g * g;
+            moment1[idx] = m;
+            moment2[idx] = v;
+            float step = (m / bias_correction1) / (sqrt(v / bias_correction2) + eps);
+            params[idx] = clamp(params[idx] - mlp_lr * step, min_value, max_value);
+        }
+        return;
+    }
+
+    // CTA 2 with muon_all == 0: Adam on W3[1600:1728] (128 floats = 4 per lane)
+    if (cta == 2u && muon_all == 0u) {
+        [unroll]
+        for (uint k = 0u; k < 4u; ++k) {
+            uint idx = 1600u + k * 32u + lane;
+            float g = asfloat(grads.Load(idx * 4u));
+            grads.Store(idx * 4u, 0u);
+            if (!isfinite(g)) g = 0.0;
+            float m = beta1 * moment1[idx] + (1.0 - beta1) * g;
+            float v = beta2 * moment2[idx] + (1.0 - beta2) * g * g;
+            moment1[idx] = m;
+            moment2[idx] = v;
+            float step = (m / bias_correction1) / (sqrt(v / bias_correction2) + eps);
+            params[idx] = clamp(params[idx] - mlp_lr * step, min_value, max_value);
+        }
+        return;
+    }
+
+    // CTAs 0, 1, (and 2 when muon_all != 0): 5-step quintic Newton-Schulz Muon
+    uint offset = 0u;
+    uint rows = 16u;
+    uint cols = 32u;
+    if (cta == 1u) {
+        offset = 544u;
+        rows = 32u;
+        cols = 32u;
+    } else if (cta == 2u) {
+        offset = 1600u;
+        rows = 32u;
+        cols = 4u;
+    }
+
+    bool transposed = (rows > cols);
+    uint R = transposed ? cols : rows;
+    uint C = transposed ? rows : cols;
+    float step_scale = 0.2 * sqrt(float(max(rows, cols)));
+
+    float row_sq = 0.0;
+    if (lane < R) {
+        for (uint c = 0u; c < C; ++c) {
+            uint flat = transposed ? (c * cols + lane) : (lane * cols + c);
+            uint idx = offset + flat;
+            float g = asfloat(grads.Load(idx * 4u));
+            grads.Store(idx * 4u, 0u);
+            if (!isfinite(g)) g = 0.0;
+
+            float m = muon_beta * moment1[idx] + (1.0 - muon_beta) * g;
+            moment1[idx] = m;
+            float u = (1.0 - muon_beta) * g + muon_beta * m; // Nesterov
+            gs_muon_X[lane][c] = u;
+            row_sq += u * u;
+        }
+    }
+
+    float total_sq = WaveActiveSum(row_sq);
+    GroupMemoryBarrierWithGroupSync();
+    if (!(total_sq > 1e-24))
+        return;
+
+    float inv_norm = rsqrt(total_sq + 1e-14);
+    if (lane < R) {
+        for (uint c = 0u; c < C; ++c) {
+            gs_muon_X[lane][c] *= inv_norm;
+        }
+    }
+    GroupMemoryBarrierWithGroupSync();
+
+    static const float NS_A = 3.4445;
+    static const float NS_B = -4.7750;
+    static const float NS_C = 2.0315;
+
+    for (uint it = 0u; it < ns_steps; ++it) {
+        if (lane < R) {
+            for (uint j = 0u; j < R; ++j) {
+                float s = 0.0;
+                for (uint k = 0u; k < C; ++k) {
+                    s = fma(gs_muon_X[lane][k], gs_muon_X[j][k], s);
+                }
+                gs_muon_A[lane][j] = s;
+            }
+        }
+        GroupMemoryBarrierWithGroupSync();
+
+        if (lane < R) {
+            for (uint j = 0u; j < R; ++j) {
+                float a2 = 0.0;
+                for (uint k = 0u; k < R; ++k) {
+                    a2 = fma(gs_muon_A[lane][k], gs_muon_A[k][j], a2);
+                }
+                gs_muon_B[lane][j] = fma(NS_C, a2, NS_B * gs_muon_A[lane][j]);
+            }
+        }
+        GroupMemoryBarrierWithGroupSync();
+
+        float xn[32] = {};
+        if (lane < R) {
+            for (uint c = 0u; c < C; ++c) {
+                float s = NS_A * gs_muon_X[lane][c];
+                for (uint k = 0u; k < R; ++k) {
+                    s = fma(gs_muon_B[lane][k], gs_muon_X[k][c], s);
+                }
+                xn[c] = s;
+            }
+        }
+        GroupMemoryBarrierWithGroupSync();
+        if (lane < R) {
+            for (uint c = 0u; c < C; ++c) {
+                gs_muon_X[lane][c] = xn[c];
+            }
+        }
+        GroupMemoryBarrierWithGroupSync();
+    }
+
+    if (lane < R) {
+        float eff_lr = muon_lr * step_scale;
+        for (uint c = 0u; c < C; ++c) {
+            uint flat = transposed ? (c * cols + lane) : (lane * cols + c);
+            uint idx = offset + flat;
+            float p = params[idx] - eff_lr * gs_muon_X[lane][c];
+            params[idx] = clamp(p, min_value, max_value);
+        }
+    }
+}

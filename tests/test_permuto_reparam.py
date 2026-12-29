@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import time
 import numpy as np
+import slangpy as spy
 import pytest
 
 from falcor2_volpath_sm import (
@@ -225,3 +226,107 @@ def test_gpu_muon_newton_schulz_parity(device) -> None:
         assert float(np.max(np.abs(W_gpu - W_ref))) < 1e-5
         assert float(np.max(np.abs(M_gpu - M_ref))) < 1e-6
         assert np.all(G_after == 0.0)
+
+
+def test_fused_muon_mlp_2x32_parity(device) -> None:
+    """Verify 1-dispatch 4-CTA parallel `muon_mlp_2x32_step_fused_zero` matches sequential
+    per-matrix `muon_matrix_step_fused_zero` + `adam_step_fused_zero` to <1e-6."""
+    import math
+    from falcor2_volpath_sm._fast_dispatch import FastKernel
+
+    tools = spy.Module.load_from_file(device, "volpath_sm/media_tools.slang")
+    rng = np.random.default_rng(321)
+    for muon_all in (0, 1):
+        p0 = rng.normal(0.0, 0.3, size=1732).astype(np.float32)
+        g0 = rng.normal(0.0, 0.5, size=1732).astype(np.float32)
+        m1_0 = rng.normal(0.0, 0.1, size=1732).astype(np.float32)
+        m2_0 = rng.uniform(0.001, 0.05, size=1732).astype(np.float32)
+
+        def _mk(arr, raw=False):
+            kw = {} if raw else {"struct_size": 4}
+            return device.create_buffer(
+                size=arr.nbytes,
+                usage=spy.BufferUsage.unordered_access | spy.BufferUsage.copy_source,
+                data=arr.copy(),
+                **kw,
+            )
+
+        # Sequential reference
+        pb_o, gb_o, m1_o, m2_o = _mk(p0), _mk(g0, True), _mk(m1_0), _mk(m2_0)
+        cmd = device.create_command_encoder()
+        mats = [(0, 16, 32), (544, 32, 32)] + ([(1600, 32, 4)] if muon_all else [])
+        spans = [(512, 32), (1568, 32)] + ([(1728, 4)] if muon_all else [(1600, 132)])
+        for off, r, c in mats:
+            tools.muon_matrix_step_fused_zero.dispatch(
+                thread_count=spy.uint3(32, 1, 1), params=pb_o, grads=gb_o, moment=m1_o,
+                offset=off, rows=r, cols=c, lr=0.0375, beta=0.95,
+                step_scale=float(0.2 * math.sqrt(max(r, c))), weight_decay=0.0,
+                nesterov=1, ns_steps=5, min_value=-10.0, max_value=10.0, command_encoder=cmd,
+            )
+        for off, cnt in spans:
+            tools.adam_step_fused_zero.dispatch(
+                thread_count=spy.uint3(cnt, 1, 1), params=pb_o, grads=gb_o, moment1=m1_o, moment2=m2_o,
+                begin=off, count=cnt, lr=0.008, beta1=0.9, beta2=0.99, eps=1e-8,
+                bias_correction1=0.1, bias_correction2=0.01, min_value=-10.0, max_value=10.0, command_encoder=cmd,
+            )
+        device.submit_command_buffer(cmd.finish())
+
+        # Fused 1-dispatch 4-CTA
+        pb_f, gb_f, m1_f, m2_f = _mk(p0), _mk(g0, True), _mk(m1_0), _mk(m2_0)
+        fk = FastKernel.from_module(device, tools, "muon_mlp_2x32_step_fused_zero", tg=(32, 1, 1))
+        fk.bind(
+            params=pb_f, grads=gb_f, moment1=m1_f, moment2=m2_f,
+            muon_lr=0.0375, muon_beta=0.95, muon_all=muon_all, ns_steps=5,
+            mlp_lr=0.008, beta1=0.9, beta2=0.99, eps=1e-8,
+            bias_correction1=0.1, bias_correction2=0.01, min_value=-10.0, max_value=10.0,
+        )
+        cmd2 = device.create_command_encoder()
+        fk.dispatch_groups(cmd2, 4)
+        device.submit_command_buffer(cmd2.finish())
+        device.wait()
+
+        assert np.max(np.abs(pb_o.to_numpy().view(np.float32) - pb_f.to_numpy().view(np.float32))) < 1e-6
+        assert np.max(np.abs(gb_f.to_numpy().view(np.float32))) == 0.0
+        assert np.max(np.abs(m1_o.to_numpy().view(np.float32) - m1_f.to_numpy().view(np.float32))) < 1e-6
+        assert np.max(np.abs(m2_o.to_numpy().view(np.float32) - m2_f.to_numpy().view(np.float32))) < 1e-6
+
+
+def test_permuto_mlp_coopmat_tensor_core_parity(device) -> None:
+    """Verify Blackwell/Ada VK_KHR_cooperative_matrix Tensor Core Permuto-MLP backend matches
+    exact FP32 backward gradients (cos > 0.9995, norm ratio within 1%) even at 1e-7 voxel grads."""
+    if not (hasattr(spy, "Feature") and hasattr(spy.Feature, "cooperative_matrix") and device.has_feature(spy.Feature.cooperative_matrix)):
+        pytest.skip("Device does not expose VK_KHR_cooperative_matrix")
+
+    rng = np.random.default_rng(77)
+    vols = VolumeBundle(
+        device,
+        [HeterogeneousVolume(
+            np.full((16, 16, 16, 1), 0.3, np.float32), (-0.5,) * 3, (0.5,) * 3,
+            albedo_grid=np.full((16, 16, 16, 3), 0.5, np.float32),
+        )],
+    )
+    r32 = PermutoMLPReparam(vols, 0, PermutoReparamConfig(table_size=1024, min_scale=2.0, max_scale=16.0, seed=42, use_coopmat=False))
+    rcm = PermutoMLPReparam(vols, 0, PermutoReparamConfig(table_size=1024, min_scale=2.0, max_scale=16.0, seed=42, use_coopmat=True))
+    assert rcm._use_coopmat
+
+    for grad_scale in (1.0, 1e-7):
+        gs = (rng.normal(0.0, 1.0, size=(16, 16, 16, 1)) * (rng.random((16, 16, 16, 1)) < 0.4) * grad_scale).astype(np.float32)
+        ga = (rng.normal(0.0, 1.0, size=(16, 16, 16, 3)) * (rng.random((16, 16, 16, 1)) < 0.4) * grad_scale).astype(np.float32)
+
+        def _bwd(rep):
+            rep.zero_neural_grads()
+            cmd = device.create_command_encoder()
+            cmd.upload_buffer_data(vols.grid_grad_buffer, 0, gs.ravel())
+            cmd.upload_buffer_data(vols.albedo_grad_buffer, 0, ga.ravel())
+            rep.record_backward(cmd, zero_voxel_grad=True)
+            device.submit_command_buffer(cmd.finish())
+            device.wait()
+            return rep.read_neural_grads()
+
+        tg32, mg32 = _bwd(r32)
+        tgcm, mgcm = _bwd(rcm)
+        for a, b in ((tg32, tgcm), (mg32, mgcm)):
+            cos = float(np.dot(a, b) / (np.linalg.norm(a) * np.linalg.norm(b) + 1e-30))
+            ratio = float(np.linalg.norm(b) / (np.linalg.norm(a) + 1e-30))
+            assert cos > 0.9995, f"CoopMat grad cosine mismatch at scale={grad_scale}: {cos}"
+            assert abs(ratio - 1.0) < 0.01, f"CoopMat grad norm mismatch at scale={grad_scale}: {ratio}"

@@ -595,3 +595,147 @@ public void decompress_grad_block(
     }
     out_grads.Store((offset + idx) * 4u, asuint(g));
 }
+
+/// Fused 1-dispatch volume packer for sigma_t (gid.y == 0) + RGB albedo (gid.y == 1..3).
+/// Dispatch groups = (num_scale_blocks, has_albedo ? 4 : 1, 1). Bit-exact with 4x pack_dense_channel_quant!
+[shader("compute")]
+[numthreads(64, 1, 1)]
+public void pack_dense_volume_quant_all(
+    uint3 gid : SV_GroupID,
+    uint3 gtid : SV_GroupThreadID,
+    StructuredBuffer<float> sigma_data,
+    StructuredBuffer<float> albedo_data,
+    RWStructuredBuffer<uint> sigma_words,
+    RWStructuredBuffer<uint> sigma_scales,
+    RWStructuredBuffer<uint> albedo_words,
+    RWStructuredBuffer<uint> albedo_scales,
+    uniform uint sigma_offset,
+    uniform uint albedo_offset,
+    uniform uint3 dims,
+    uniform uint bits,
+    uniform uint stochastic,
+    uniform uint rng_seed
+)
+{
+    uint3 sdims = (dims + uint3(3u)) >> 2u;
+    uint sb = gid.x;
+    uint sz = sb % sdims.z;
+    uint srem = sb / sdims.z;
+    uint sy = srem % sdims.y;
+    uint sx = srem / sdims.y;
+
+    bool is_alb = (gid.y > 0u);
+    uint ch = is_alb ? (gid.y - 1u) : 0u;
+    uint src_channels = is_alb ? 3u : 1u;
+    uint dst_stride = is_alb ? 3u : 1u;
+    uint seed_eff = is_alb ? (rng_seed + ch * 1000003u) : rng_seed;
+
+    uint lid = gtid.x;
+    uint lz = lid & 3u;
+    uint ly = (lid >> 2u) & 3u;
+    uint lx = lid >> 4u;
+
+    uint gx = sx * 4u + lx;
+    uint gy = sy * 4u + ly;
+    uint gz = sz * 4u + lz;
+    bool in_b = (gx < dims.x) && (gy < dims.y) && (gz < dims.z);
+
+    float v = 0.0;
+    if (in_b) {
+        uint flat = ((gx * dims.y + gy) * dims.z + gz) * src_channels + ch;
+        v = is_alb ? albedo_data[albedo_offset + flat] : sigma_data[sigma_offset + flat];
+        if (!isfinite(v)) v = 0.0;
+    }
+    gs_vals[lid] = v;
+    gs_min_v[lid] = in_b ? v : 1e30;
+    gs_max_v[lid] = in_b ? v : -1e30;
+    GroupMemoryBarrierWithGroupSync();
+
+    [unroll]
+    for (uint s = 32u; s > 0u; s >>= 1u) {
+        if (lid < s) {
+            gs_min_v[lid] = min(gs_min_v[lid], gs_min_v[lid + s]);
+            gs_max_v[lid] = max(gs_max_v[lid], gs_max_v[lid + s]);
+        }
+        GroupMemoryBarrierWithGroupSync();
+    }
+
+    float bmin = (gs_min_v[0] < 1e20) ? gs_min_v[0] : 0.0;
+    float bmax = (gs_max_v[0] > -1e20) ? gs_max_v[0] : bmin;
+    float qmax_f = (bits == 4u) ? 15.0 : 3.0;
+    float raw_scale = max((bmax - bmin) / qmax_f, 1e-6);
+    uint packed_ms = pack_half2(bmin, raw_scale);
+    float2 ms = unpack_half2(packed_ms);
+
+    if (lid == 0u) {
+        if (is_alb) albedo_scales[sb * 3u + ch] = packed_ms;
+        else        sigma_scales[sb] = packed_ms;
+    }
+
+    uint q = 0u;
+    if (in_b) {
+        float norm = (v - ms.x) / max(ms.y, 1e-7);
+        float qf;
+        if (stochastic != 0u) {
+            float u = quant_rng_float(((gx * dims.y + gy) * dims.z + gz) * src_channels + ch, seed_eff);
+            qf = floor(norm + u);
+        } else {
+            qf = round(norm);
+        }
+        q = uint(clamp(qf, 0.0, qmax_f));
+    }
+    gs_q[lid] = q;
+    GroupMemoryBarrierWithGroupSync();
+
+    uint3 mdims = (dims + uint3(1u)) >> 1u;
+    if (bits == 4u) {
+        if (lid < 8u) {
+            uint mx = (lid >> 2u) & 1u;
+            uint my = (lid >> 1u) & 1u;
+            uint mz = lid & 1u;
+            uint gmx = sx * 2u + mx;
+            uint gmy = sy * 2u + my;
+            uint gmz = sz * 2u + mz;
+            if (gmx < mdims.x && gmy < mdims.y && gmz < mdims.z) {
+                uint word = 0u;
+                [unroll]
+                for (uint sub = 0u; sub < 8u; ++sub) {
+                    uint vx = mx * 2u + ((sub >> 2u) & 1u);
+                    uint vy = my * 2u + ((sub >> 1u) & 1u);
+                    uint vz = mz * 2u + (sub & 1u);
+                    uint qv = gs_q[(vx << 4u) | (vy << 2u) | vz];
+                    word |= (qv & 0xFu) << (sub * 4u);
+                }
+                uint mb = (gmx * mdims.y + gmy) * mdims.z + gmz;
+                if (is_alb) albedo_words[mb * 3u + ch] = word;
+                else        sigma_words[mb] = word;
+            }
+        }
+    } else {
+        if (lid < 4u) {
+            uint mx = (lid >> 1u) & 1u;
+            uint my = lid & 1u;
+            uint gmx = sx * 2u + mx;
+            uint gmy = sy * 2u + my;
+            uint gmz0 = sz * 2u;
+            if (gmx < mdims.x && gmy < mdims.y && gmz0 < mdims.z) {
+                uint word = 0u;
+                [unroll]
+                for (uint pair = 0u; pair < 2u; ++pair) {
+                    uint mz = pair;
+                    [unroll]
+                    for (uint sub = 0u; sub < 8u; ++sub) {
+                        uint vx = mx * 2u + ((sub >> 2u) & 1u);
+                        uint vy = my * 2u + ((sub >> 1u) & 1u);
+                        uint vz = mz * 2u + (sub & 1u);
+                        uint qv = gs_q[(vx << 4u) | (vy << 2u) | vz];
+                        word |= (qv & 0x3u) << ((pair * 8u + sub) * 2u);
+                    }
+                }
+                uint mb0 = (gmx * mdims.y + gmy) * mdims.z + gmz0;
+                if (is_alb) albedo_words[(mb0 >> 1u) * 3u + ch] = word;
+                else        sigma_words[mb0 >> 1u] = word;
+            }
+        }
+    }
+}

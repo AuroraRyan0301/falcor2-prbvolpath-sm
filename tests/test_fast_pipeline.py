@@ -218,3 +218,31 @@ def test_fast_pipeline_adaptive_and_speed_profile(device) -> None:
     ms_per_step = (time.perf_counter() - t0) / 20.0 * 1e3
     print(f"step_many(20) wall time: {ms_per_step:.3f} ms/step")
     assert ms_per_step < 10.0
+
+
+def test_morton_sort_exact_permutation(device) -> None:
+    """Verify 2048-bucket GPU Morton ray-coherence sort preserves exact pixel multiset & GD pairs."""
+    sig = make_procedural_cloud_grid(resolution=8, channels=1)
+    alb = make_procedural_cloud_albedo(resolution=8)
+    scene, cams, vols = make_multiview_scene(device, sig, num_views=4, width=32, height=32, albedo_grid=alb)
+    integ = PRBVolpathSMIntegrator.quad(device, max_depth=4, rr_depth=4)
+    targets = [integ.render(scene, c, vols, spp=8, seed=10 + i) for i, c in enumerate(cams)]
+
+    # MCMC + GD paired mode: pairs (2k, 2k+1) must remain intact as atomic pairs!
+    cfg = FastTrainerConfig(
+        batch_pixels=512, spp_half=2, max_depth=4, rr_depth=4,
+        use_mcmc=True, grad_domain_weight=0.05, use_morton_sort=True,
+    )
+    tr = FastVolpathTrainer(device, scene, cams, targets, vols, config=cfg)
+    for s in range(3):
+        cmd = device.create_command_encoder()
+        tr.record_backward_step(cmd, seed=100 + s * 7, alt_seed=500 + s * 11, step_idx=s)
+        device.submit_command_buffer(cmd.finish())
+        device.wait()
+        src_idx = tr._explicit_active_idx_buf.to_numpy().view(np.uint32)[: cfg.batch_pixels]
+        dst_idx = tr._sorted_active_idx_buf.to_numpy().view(np.uint32)[: cfg.batch_pixels]
+        assert np.array_equal(np.sort(src_idx), np.sort(dst_idx))
+        assert set(zip(src_idx[0::2].tolist(), src_idx[1::2].tolist())) == set(
+            zip(dst_idx[0::2].tolist(), dst_idx[1::2].tolist())
+        )
+        assert int(tr._morton_counts_buf.to_numpy().view(np.uint32).sum()) == 0

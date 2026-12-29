@@ -22,6 +22,7 @@ import numpy as np
 import slangpy as spy
 from falcor2.editor.scene_shader import SceneShaderHelper
 
+from ._fast_dispatch import FastKernel
 from .optim import GPUVolumeOptimizer
 from .profiler import GPUProfiler
 from .quantization import QuantizedVolumeCache
@@ -176,6 +177,7 @@ class FastTrainerConfig:
     loss_clamp: float = 0.0
     lambda_var: float = 0.0         # DiffVar-SM variance penalty weight
     cull_background: bool = True
+    use_morton_sort: bool = False         # Optional 1-pass GPU Morton ray-coherence sort (best for out-of-L2 256^3+ grids)
     is_orthographic: bool = False
     ema_beta: float = 0.85
     max_compact_records_factor: int = 3
@@ -312,6 +314,10 @@ class FastVolpathTrainer:
         self._media_tools_mod = spy.Module.load_from_file(device, "volpath_sm/media_tools.slang")
         self._laplace_scratch_sig: spy.Buffer | None = None
         self._laplace_scratch_alb: spy.Buffer | None = None
+        self._laplace_fks: dict[Any, Any] = {}
+        self._buf_gen: int = 0
+        self._util_fks: dict[str, FastKernel] | None = None
+        self._util_bound_gen: int = -1
 
         # Allocate reusable scratch buffers sized for config.batch_pixels
         self._alloc_batch_buffers(self.config.batch_pixels, self.config.spp_half)
@@ -322,14 +328,7 @@ class FastVolpathTrainer:
         self._base_module = spy.Module.load_from_file(device, "volpath_sm/fast_pipeline.slang")
         self._kernel_cache: dict[Any, dict[str, Any]] = {}
         self._kernel_cache_key: Any = None
-        self._clear_fn: Any = None
-        self._reduce_mcmc_fn: Any = None
-        self._mcmc_step_fn: Any = None
-        self._primal_loss_fn: Any = None
-        self._replay_compact_fn: Any = None
-        self._prep_indirect_fn: Any = None
-        self._probes_direct_pipe: Any = None
-        self._probes_suffix_pipe: Any = None
+        self._active_bundle_fks: dict[str, Any] | None = None
         self._has_geom: bool = False
         self._step_idx: int = 0
         self._quant_caches: dict[int, QuantizedVolumeCache] = {}
@@ -342,6 +341,7 @@ class FastVolpathTrainer:
         num_lanes = int(batch_pixels) * 2 * int(spp_half)
         self._batch_pixels_cap = int(batch_pixels)
         self._num_lanes_cap = num_lanes
+        self._buf_gen += 1
 
         self._explicit_batch_buf = dev.create_buffer(
             size=batch_pixels * _ACTIVE_PIXEL_BYTES,
@@ -471,6 +471,34 @@ class FastVolpathTrainer:
             usage=spy.BufferUsage.unordered_access,
             data=np.zeros(r_count, dtype=np.uint32),
         )
+        self._sorted_batch_buf = dev.create_buffer(
+            size=max(batch_pixels, 1) * _ACTIVE_PIXEL_BYTES,
+            struct_size=_ACTIVE_PIXEL_BYTES,
+            usage=spy.BufferUsage.shader_resource | spy.BufferUsage.unordered_access,
+        )
+        self._sorted_active_idx_buf = dev.create_buffer(
+            size=max(batch_pixels, 1) * 4,
+            struct_size=4,
+            usage=spy.BufferUsage.shader_resource | spy.BufferUsage.unordered_access,
+            data=np.zeros(max(batch_pixels, 1), dtype=np.uint32),
+        )
+        self._morton_keys_buf = dev.create_buffer(
+            size=max(batch_pixels, 1) * 4,
+            struct_size=4,
+            usage=spy.BufferUsage.shader_resource | spy.BufferUsage.unordered_access,
+        )
+        self._morton_counts_buf = dev.create_buffer(
+            size=2048 * 4,
+            struct_size=4,
+            usage=spy.BufferUsage.shader_resource | spy.BufferUsage.unordered_access,
+            data=np.zeros(2048, dtype=np.uint32),
+        )
+        self._morton_offsets_buf = dev.create_buffer(
+            size=2048 * 4,
+            struct_size=4,
+            usage=spy.BufferUsage.shader_resource | spy.BufferUsage.unordered_access,
+            data=np.zeros(2048, dtype=np.uint32),
+        )
         self._restir_parity = 0
 
     def _has_scene_geometry(self) -> bool:
@@ -543,18 +571,10 @@ class FastVolpathTrainer:
             enable_restir,
             vol_qbits,
         )
-        if cache_key == self._kernel_cache_key:
+        if cache_key == self._kernel_cache_key and self._active_bundle_fks is not None:
             return
         if cache_key in self._kernel_cache:
-            cached = self._kernel_cache[cache_key]
-            self._clear_fn = cached["clear"]
-            self._reduce_mcmc_fn = cached["reduce_mcmc"]
-            self._mcmc_step_fn = cached["mcmc_step"]
-            self._primal_loss_fn = cached["primal_loss"]
-            self._replay_compact_fn = cached["replay_compact"]
-            self._prep_indirect_fn = cached["prep_indirect"]
-            self._probes_direct_pipe = cached["probes_direct"]
-            self._probes_suffix_pipe = cached["probes_suffix"]
+            self._active_bundle_fks = self._kernel_cache[cache_key]
             self._has_geom = has_geom
             self._kernel_cache_key = cache_key
             return
@@ -577,26 +597,7 @@ class FastVolpathTrainer:
         if not any(tc.interface_name == "IMaterial" for tc in type_conformances):
             type_conformances.append(spy.TypeConformance("IMaterial", "InvalidMaterial", 0))
 
-        def _wrap(entry: Any) -> Any:
-            fn = (
-                entry.constants(constants)
-                .prelude(prelude)
-                .type_conformances(type_conformances)
-                .write(self._scene_shader.bind_scene)
-                .write(self._bind_light_sampler)
-            )
-            if vol_qbits != 0:
-                fn = fn.write(self._bind_quant_globals)
-            return fn
-
-        self._clear_fn = _wrap(module.clear_step_counters)
-        self._reduce_mcmc_fn = _wrap(module.reduce_mcmc_energy)
-        self._mcmc_step_fn = _wrap(module.mcmc_step_pixels)
-        self._primal_loss_fn = _wrap(module.fused_batch_primal_loss)
-        self._replay_compact_fn = _wrap(module.fused_adjoint_replay_compact)
-        self._prep_indirect_fn = _wrap(module.prepare_indirect_args)
-
-        # Build specialized ComputePipelines for hardware dispatch_compute_indirect
+        # Build specialized ComputePipelines + persistent Root ShaderObjects (ZERO per-step reflection!)
         spec_lines = ["import falcor2.render;", prelude]
         for k, v in constants.items():
             spec_lines.append(f"export static const bool {k} = {'true' if v else 'false'};")
@@ -604,27 +605,175 @@ class FastVolpathTrainer:
         spec_name = f"fast_spec_{abs(hash(cache_key)) & 0xFFFFFFFF:08x}"
         sess = module.session
         spec_mod = sess.load_module_from_source(spec_name, spec_src)
-        def _make_indirect_pipe(ep_name: str) -> spy.ComputePipeline:
+
+        def _link_fk(ep_name: str, tg: tuple[int, int, int]) -> FastKernel:
             prog = self._device.link_program(
                 [module.device_module, spec_mod],
                 [module.device_module.entry_point(ep_name, type_conformances)],
             )
-            return self._device.create_compute_pipeline(prog)
+            pipe = self._device.create_compute_pipeline(prog)
+            return FastKernel(self._device, prog, pipe, tg=tg)
 
-        self._probes_direct_pipe = _make_indirect_pipe("fused_probes_direct_indirect")
-        self._probes_suffix_pipe = _make_indirect_pipe("fused_probes_suffix_indirect")
-        self._kernel_cache[cache_key] = {
-            "clear": self._clear_fn,
-            "reduce_mcmc": self._reduce_mcmc_fn,
-            "mcmc_step": self._mcmc_step_fn,
-            "primal_loss": self._primal_loss_fn,
-            "replay_compact": self._replay_compact_fn,
-            "prep_indirect": self._prep_indirect_fn,
-            "probes_direct": self._probes_direct_pipe,
-            "probes_suffix": self._probes_suffix_pipe,
+        def _link_fk_pair(ep_name: str, tg: tuple[int, int, int]) -> tuple[FastKernel, FastKernel]:
+            prog = self._device.link_program(
+                [module.device_module, spec_mod],
+                [module.device_module.entry_point(ep_name, type_conformances)],
+            )
+            pipe = self._device.create_compute_pipeline(prog)
+            return FastKernel(self._device, prog, pipe, tg=tg), FastKernel(self._device, prog, pipe, tg=tg)
+
+        # Compile non-scene utility kernels ONCE across all precision modes
+        if self._util_fks is None:
+            self._util_fks = {
+                "clear": _link_fk("clear_step_counters", (1, 1, 1)),
+                "reduce_mcmc": _link_fk("reduce_mcmc_energy", (64, 1, 1)),
+                "mcmc_step": _link_fk("mcmc_step_pixels", (64, 1, 1)),
+                "prep_indirect": _link_fk("prepare_indirect_args", (1, 1, 1)),
+                "morton_count": _link_fk("morton_count_buckets", (64, 1, 1)),
+                "morton_prefix": _link_fk("morton_prefix_sum_2048", (256, 1, 1)),
+                "morton_scatter": _link_fk("morton_scatter_items", (64, 1, 1)),
+            }
+            self._util_bound_gen = -1
+
+        primal_fk = _link_fk("fused_batch_primal_loss", (64, 1, 1))
+        replay_fk = _link_fk("fused_adjoint_replay_compact", (64, 1, 1))
+        probes_direct_fks = _link_fk_pair("fused_probes_direct_indirect", (64, 1, 1))
+        probes_suffix_fks = _link_fk_pair("fused_probes_suffix_indirect", (64, 1, 1))
+
+        bundle_fks = {
+            "primal": primal_fk,
+            "replay": replay_fk,
+            "probes_direct": probes_direct_fks,
+            "probes_suffix": probes_suffix_fks,
+            "bound_sig": None,
+            "last_exp_id": -1,
+            "last_exp_idx_id": -1,
         }
+        self._kernel_cache[cache_key] = bundle_fks
+        self._active_bundle_fks = bundle_fks
         self._has_geom = has_geom
         self._kernel_cache_key = cache_key
+
+    def _ensure_static_bindings(self) -> None:
+        assert self._util_fks is not None and self._active_bundle_fks is not None
+        if self._util_bound_gen != self._buf_gen:
+            self._util_fks["clear"].bind(
+                seg_counter=self._seg_counter_buf,
+                loss_accum=self._loss_accum_buf,
+                mcmc_norm=self._mcmc_norm_buf,
+            )
+            self._util_fks["reduce_mcmc"].bind(
+                pixel_ema_error=self._pixel_ema_buf,
+                pixel_edge_prior=self._pixel_edge_buf,
+                mcmc_norm=self._mcmc_norm_buf,
+            )
+            self._util_fks["mcmc_step"].bind(
+                active_pixels=self._active_pixels_buf,
+                pixel_ema_error=self._pixel_ema_buf,
+                pixel_edge_prior=self._pixel_edge_buf,
+                view_xy_to_active=self._view_xy_lut_buf,
+                mcmc_norm=self._mcmc_norm_buf,
+                mcmc_states=self._mcmc_states_buf,
+                explicit_batch_pixels=self._explicit_batch_buf,
+                explicit_active_indices=self._explicit_active_idx_buf,
+            )
+            self._util_fks["prep_indirect"].bind(
+                seg_counter=self._seg_counter_buf,
+                indirect_args=self._indirect_args_buf,
+                max_compact_records=int(self._max_compact_records),
+                n_probes=int(self.config.gradient_samples_per_segment),
+                q_probes=int(self.config.quad_probes),
+            )
+            self._util_fks["morton_count"].bind(
+                active_pixels=self._active_pixels_buf,
+                src_explicit_pixels=self._explicit_batch_buf,
+                item_keys=self._morton_keys_buf,
+                bucket_counts=self._morton_counts_buf,
+            )
+            self._util_fks["morton_prefix"].bind(
+                bucket_counts=self._morton_counts_buf,
+                bucket_offsets=self._morton_offsets_buf,
+            )
+            self._util_fks["morton_scatter"].bind(
+                active_pixels=self._active_pixels_buf,
+                src_explicit_pixels=self._explicit_batch_buf,
+                src_explicit_indices=self._explicit_active_idx_buf,
+                item_keys=self._morton_keys_buf,
+                bucket_offsets=self._morton_offsets_buf,
+                dst_sorted_pixels=self._sorted_batch_buf,
+                dst_sorted_indices=self._sorted_active_idx_buf,
+            )
+            self._util_bound_gen = self._buf_gen
+
+        vol_gen = int(getattr(self.volumes, "_upload_gen", 0))
+        q_id = id(self._active_quant_cache) if (self._active_quant_cache is not None and self.config.volume_quant_bits != 0) else 0
+        sig = (self._buf_gen, vol_gen, q_id)
+        fks = self._active_bundle_fks
+        if fks["bound_sig"] == sig:
+            return
+
+        media = self.volumes.media_binding()
+
+        def _bind_scene_and_quant(fk: FastKernel) -> None:
+            rc = fk.root_cur
+            self._scene_shader.bind_scene(rc)
+            self._bind_light_sampler(rc)
+            if q_id != 0 and self._active_quant_cache is not None:
+                self._active_quant_cache.bind_globals(rc)
+
+        # Primal + Loss
+        pfk: FastKernel = fks["primal"]
+        _bind_scene_and_quant(pfk)
+        pfk.bind(
+            media=media,
+            cameras=self._cameras_buf,
+            targets=self._targets_buf,
+            active_pixels=self._active_pixels_buf,
+            explicit_batch_pixels=self._explicit_batch_buf,
+            explicit_active_indices=self._explicit_active_idx_buf,
+            resolved_batch_pixels=self._resolved_batch_buf,
+            lane_radiance=self._lane_radiance_buf,
+            lane_adj=self._lane_adj_buf,
+            lane_L_indep=self._lane_L_indep_buf,
+            pixel_ema_error=self._pixel_ema_buf,
+            loss_accum=self._loss_accum_buf,
+        )
+        fks["last_exp_id"] = id(self._explicit_batch_buf)
+        fks["last_exp_idx_id"] = id(self._explicit_active_idx_buf)
+
+        # Adjoint Replay + Compact
+        rfk: FastKernel = fks["replay"]
+        _bind_scene_and_quant(rfk)
+        rfk.bind(
+            media=media,
+            cameras=self._cameras_buf,
+            resolved_batch_pixels=self._resolved_batch_buf,
+            lane_radiance=self._lane_radiance_buf,
+            lane_adj=self._lane_adj_buf,
+            lane_L_indep=self._lane_L_indep_buf,
+            compact_records=self._compact_records_buf,
+            compact_quad_trans=self._compact_quad_trans_buf,
+            compact_quad_scatt=self._compact_quad_scatt_buf,
+            seg_counter=self._seg_counter_buf,
+        )
+
+        # Indirect Probes (2 parity slots: read/write ReSTIR ping-pong pre-bound!)
+        for parity in (0, 1):
+            for fk in (fks["probes_direct"][parity], fks["probes_suffix"][parity]):
+                _bind_scene_and_quant(fk)
+                fk.bind_root(
+                    g_probe_media=media,
+                    g_probe_records=self._compact_records_buf,
+                    g_probe_counters=self._seg_counter_buf,
+                    g_probe_quad_trans=self._compact_quad_trans_buf,
+                    g_probe_quad_scatt=self._compact_quad_scatt_buf,
+                    g_probe_nee_cache=self._probe_nee_cache_buf,
+                    g_restir_read=self._restir_bufs[parity],
+                    g_restir_write=self._restir_bufs[1 - parity],
+                    g_restir_claims=self._restir_claims_buf,
+                )
+
+        fks["bound_sig"] = sig
 
     def _make_settings_dict(
         self,
@@ -678,24 +827,6 @@ class FastVolpathTrainer:
             "_pad_mcmc": 0,
         }
 
-    def _bind_probe_globals(self, so: spy.ShaderObject, settings: dict[str, Any], media: dict[str, Any]) -> None:
-        cur = spy.ShaderCursor(so)
-        self._scene_shader.bind_scene(cur)
-        self._bind_light_sampler(cur)
-        if self._active_quant_cache is not None and self.config.volume_quant_bits != 0:
-            self._active_quant_cache.bind_globals(cur)
-        cur["g_probe_settings"] = settings
-        cur["g_probe_media"] = media
-        cur["g_probe_records"] = self._compact_records_buf
-        cur["g_probe_counters"] = self._seg_counter_buf
-        cur["g_probe_quad_trans"] = self._compact_quad_trans_buf
-        cur["g_probe_quad_scatt"] = self._compact_quad_scatt_buf
-        cur["g_probe_nee_cache"] = self._probe_nee_cache_buf
-        r_idx = self._restir_parity & 1
-        cur["g_restir_read"] = self._restir_bufs[r_idx]
-        cur["g_restir_write"] = self._restir_bufs[1 - r_idx]
-        cur["g_restir_claims"] = self._restir_claims_buf
-
     def record_backward_step(
         self,
         cmd: spy.CommandEncoder,
@@ -720,122 +851,105 @@ class FastVolpathTrainer:
         if bp > self._batch_pixels_cap:
             self._alloc_batch_buffers(bp, self.config.spp_half)
 
+        self._ensure_static_bindings()
+        assert self._util_fks is not None and self._active_bundle_fks is not None
+        ufks = self._util_fks
+        fks = self._active_bundle_fks
+
         use_gpu_sampler = (explicit_batch_buf is None) and (self.config.use_mcmc or self.config.grad_domain_weight > 0.0)
-        sampling_mode = 1 if (explicit_batch_buf is not None or use_gpu_sampler) else 0
-        exp_buf = explicit_batch_buf if explicit_batch_buf is not None else self._explicit_batch_buf
+        do_morton = (explicit_batch_buf is None) and bool(self.config.use_morton_sort)
+        sampling_mode = 1 if (explicit_batch_buf is not None or use_gpu_sampler or do_morton) else 0
+        if explicit_batch_buf is not None:
+            exp_buf = explicit_batch_buf
+            exp_idx_buf = self._explicit_active_idx_buf
+        elif do_morton:
+            exp_buf = self._sorted_batch_buf
+            exp_idx_buf = self._sorted_active_idx_buf
+        else:
+            exp_buf = self._explicit_batch_buf
+            exp_idx_buf = self._explicit_active_idx_buf
+
         settings = self._make_settings_dict(
             seed=seed, alt_seed=alt_seed, step_idx=step_idx,
             batch_pixels=bp, sampling_mode=sampling_mode, loss_scale=loss_scale,
         )
         num_lanes = settings["num_lanes"]
-        media = self.volumes.media_binding()
         prof = self.profiler
 
         # 0. Clear counters
-        self._clear_fn.dispatch(
-            thread_count=spy.uint3(1, 1, 1),
-            seg_counter=self._seg_counter_buf,
-            loss_accum=self._loss_accum_buf,
-            mcmc_norm=self._mcmc_norm_buf,
-            command_encoder=cmd,
-        )
+        ufks["clear"].dispatch_groups(cmd, 1)
 
         # 0b. GPU Persistent MCMC / Paired Gradient-Domain Sampler (zero CPU sync!)
         if use_gpu_sampler:
             if self.config.use_mcmc:
-                self._reduce_mcmc_fn.dispatch(
-                    thread_count=spy.uint3(self.active_pixel_count, 1, 1),
-                    settings=settings,
-                    pixel_ema_error=self._pixel_ema_buf,
-                    pixel_edge_prior=self._pixel_edge_buf,
-                    mcmc_norm=self._mcmc_norm_buf,
-                    command_encoder=cmd,
-                )
+                fk_rm = ufks["reduce_mcmc"]
+                fk_rm.ep_cur["settings"] = settings
+                fk_rm.dispatch_threads(cmd, self.active_pixel_count)
             n_chains = (bp // 2) if self.config.grad_domain_weight > 0.0 else bp
-            self._mcmc_step_fn.dispatch(
-                thread_count=spy.uint3(max(n_chains, 1), 1, 1),
-                settings=settings,
-                active_pixels=self._active_pixels_buf,
-                pixel_ema_error=self._pixel_ema_buf,
-                pixel_edge_prior=self._pixel_edge_buf,
-                view_xy_to_active=self._view_xy_lut_buf,
-                mcmc_norm=self._mcmc_norm_buf,
-                mcmc_states=self._mcmc_states_buf,
-                explicit_batch_pixels=self._explicit_batch_buf,
-                explicit_active_indices=self._explicit_active_idx_buf,
-                use_mcmc_mh=1 if self.config.use_mcmc else 0,
-                command_encoder=cmd,
-            )
+            fk_ms = ufks["mcmc_step"]
+            fk_ms.ep_cur["settings"] = settings
+            fk_ms.ep_cur["use_mcmc_mh"] = 1 if self.config.use_mcmc else 0
+            fk_ms.dispatch_threads(cmd, max(n_chains, 1))
+
+        # 0c. 1-Pass GPU Morton (view_idx, 4x4 tile) Ray-Coherence Bucket Sort
+        if do_morton:
+            is_paired_gd = 1 if (use_gpu_sampler and self.config.grad_domain_weight > 0.0) else 0
+            src_from_exp = 1 if use_gpu_sampler else 0
+            n_items = (bp // 2) if is_paired_gd else bp
+            fk_mc = ufks["morton_count"]
+            fk_mc.ep_cur["settings"] = settings
+            fk_mc.ep_cur["src_from_explicit"] = src_from_exp
+            fk_mc.ep_cur["is_paired_gd"] = is_paired_gd
+            fk_mc.dispatch_threads(cmd, max(n_items, 1))
+            ufks["morton_prefix"].dispatch_groups(cmd, 1)
+            fk_ms2 = ufks["morton_scatter"]
+            fk_ms2.ep_cur["settings"] = settings
+            fk_ms2.ep_cur["src_from_explicit"] = src_from_exp
+            fk_ms2.ep_cur["is_paired_gd"] = is_paired_gd
+            fk_ms2.dispatch_threads(cmd, max(n_items, 1))
 
         # 1. Fused Split-Sample Primal + Loss + dL/dI
         h1 = prof.begin_range(cmd, "1_fused_primal_loss") if prof else -1
-        self._primal_loss_fn.dispatch(
-            thread_count=spy.uint3(num_lanes, 1, 1),
-            settings=settings,
-            media=media,
-            cameras=self._cameras_buf,
-            targets=self._targets_buf,
-            active_pixels=self._active_pixels_buf,
-            explicit_batch_pixels=exp_buf,
-            explicit_active_indices=self._explicit_active_idx_buf,
-            resolved_batch_pixels=self._resolved_batch_buf,
-            lane_radiance=self._lane_radiance_buf,
-            lane_adj=self._lane_adj_buf,
-            lane_L_indep=self._lane_L_indep_buf,
-            pixel_ema_error=self._pixel_ema_buf,
-            loss_accum=self._loss_accum_buf,
-            command_encoder=cmd,
-        )
+        pfk: FastKernel = fks["primal"]
+        pfk.ep_cur["settings"] = settings
+        exp_id = id(exp_buf)
+        if exp_id != fks["last_exp_id"]:
+            pfk.ep_cur["explicit_batch_pixels"] = exp_buf
+            fks["last_exp_id"] = exp_id
+        exp_idx_id = id(exp_idx_buf)
+        if exp_idx_id != fks["last_exp_idx_id"]:
+            pfk.ep_cur["explicit_active_indices"] = exp_idx_buf
+            fks["last_exp_idx_id"] = exp_idx_id
+        pfk.dispatch_threads(cmd, num_lanes)
         if prof:
             prof.end_range(cmd, h1)
 
         # 2. Compact Adjoint Replay + Register Reservoir + Warp-Aggregated Append
         h2 = prof.begin_range(cmd, "2_replay_compact") if prof else -1
-        self._replay_compact_fn.dispatch(
-            thread_count=spy.uint3(num_lanes, 1, 1),
-            settings=settings,
-            media=media,
-            cameras=self._cameras_buf,
-            resolved_batch_pixels=self._resolved_batch_buf,
-            lane_radiance=self._lane_radiance_buf,
-            lane_adj=self._lane_adj_buf,
-            lane_L_indep=self._lane_L_indep_buf,
-            compact_records=self._compact_records_buf,
-            compact_quad_trans=self._compact_quad_trans_buf,
-            compact_quad_scatt=self._compact_quad_scatt_buf,
-            seg_counter=self._seg_counter_buf,
-            command_encoder=cmd,
-        )
+        rfk: FastKernel = fks["replay"]
+        rfk.ep_cur["settings"] = settings
+        rfk.dispatch_threads(cmd, num_lanes)
         if prof:
             prof.end_range(cmd, h2)
 
         # 3. Prepare hardware DispatchIndirectArgs
-        self._prep_indirect_fn.dispatch(
-            thread_count=spy.uint3(1, 1, 1),
-            seg_counter=self._seg_counter_buf,
-            indirect_args=self._indirect_args_buf,
-            max_compact_records=int(self._max_compact_records),
-            n_probes=int(self.config.gradient_samples_per_segment),
-            q_probes=int(self.config.quad_probes),
-            command_encoder=cmd,
-        )
+        ufks["prep_indirect"].dispatch_groups(cmd, 1)
         cmd.set_buffer_state(self._indirect_args_buf, spy.ResourceState.indirect_argument)
 
+        parity = self._restir_parity & 1
         # 4A. Indirect Direct NEE + Transmittance Probes
         h3 = prof.begin_range(cmd, "3_probes_direct_ind") if prof else -1
-        with cmd.begin_compute_pass() as cp:
-            so = cp.bind_pipeline(self._probes_direct_pipe)
-            self._bind_probe_globals(so, settings, media)
-            cp.dispatch_compute_indirect(spy.BufferOffsetPair(self._indirect_args_buf, 0))
+        dfk: FastKernel = fks["probes_direct"][parity]
+        dfk.root_cur["g_probe_settings"] = settings
+        dfk.dispatch_indirect(cmd, self._indirect_args_buf, 0)
         if prof:
             prof.end_range(cmd, h3)
 
         # 4B. Indirect Suffix Indirect-Illumination Probes
         h4 = prof.begin_range(cmd, "4_probes_suffix_ind") if prof else -1
-        with cmd.begin_compute_pass() as cp:
-            so = cp.bind_pipeline(self._probes_suffix_pipe)
-            self._bind_probe_globals(so, settings, media)
-            cp.dispatch_compute_indirect(spy.BufferOffsetPair(self._indirect_args_buf, 12))
+        sfk: FastKernel = fks["probes_suffix"][parity]
+        sfk.root_cur["g_probe_settings"] = settings
+        sfk.dispatch_indirect(cmd, self._indirect_args_buf, 12)
         if prof:
             prof.end_range(cmd, h4)
 
@@ -856,31 +970,31 @@ class FastVolpathTrainer:
                 size=sig_buf.size,
                 usage=spy.BufferUsage.unordered_access | spy.BufferUsage.shader_resource,
             )
+            self._laplace_fks.clear()
+        vol_gen = int(getattr(bundle, "_upload_gen", 0))
         for i, vol in enumerate(bundle.volumes):
             if not isinstance(vol, HeterogeneousVolume):
                 continue
-            off = bundle.grid_offset(i)
             dims = vol.dims
-            ch = vol.channels
-            cnt = vol.num_floats
-            self._media_tools_mod.laplace_precond_dense_grad.dispatch(
-                thread_count=spy.uint3(cnt, 1, 1),
-                grad_in=sig_buf,
-                grad_out=self._laplace_scratch_sig,
-                offset=int(off),
-                dims=spy.uint3(dims[0], dims[1], dims[2]),
-                channels=int(ch),
-                alpha=a,
-                command_encoder=cmd,
-            )
-            self._media_tools_mod.copy_raw_floats.dispatch(
-                thread_count=spy.uint3(cnt, 1, 1),
-                src=self._laplace_scratch_sig,
-                dst=sig_buf,
-                offset=int(off),
-                count=int(cnt),
-                command_encoder=cmd,
-            )
+            cnt = int(vol.num_floats)
+            skey = ("sig", i, vol_gen)
+            pair = self._laplace_fks.get(skey)
+            if pair is None:
+                off = int(bundle.grid_offset(i))
+                fk_lap = FastKernel.from_module(self._device, self._media_tools_mod, "laplace_precond_dense_grad", tg=(64, 1, 1))
+                fk_lap.bind(
+                    grad_in=sig_buf, grad_out=self._laplace_scratch_sig,
+                    offset=off, dims=spy.uint3(dims[0], dims[1], dims[2]), channels=int(vol.channels),
+                )
+                fk_cpy = FastKernel.from_module(self._device, self._media_tools_mod, "copy_raw_floats", tg=(64, 1, 1))
+                fk_cpy.bind(src=self._laplace_scratch_sig, dst=sig_buf, offset=off, count=cnt)
+                pair = (fk_lap, fk_cpy)
+                self._laplace_fks[skey] = pair
+            fk_lap, fk_cpy = pair
+            fk_lap.ep_cur["alpha"] = a
+            fk_lap.dispatch_threads(cmd, cnt)
+            fk_cpy.dispatch_threads(cmd, cnt)
+
             if vol.has_albedo_grid:
                 alb_buf = bundle.albedo_grad_buffer
                 if self._laplace_scratch_alb is None or self._laplace_scratch_alb.size < alb_buf.size:
@@ -888,26 +1002,25 @@ class FastVolpathTrainer:
                         size=alb_buf.size,
                         usage=spy.BufferUsage.unordered_access | spy.BufferUsage.shader_resource,
                     )
-                a_off = bundle.albedo_offset(i)
-                a_cnt = vol.num_albedo_floats
-                self._media_tools_mod.laplace_precond_dense_grad.dispatch(
-                    thread_count=spy.uint3(a_cnt, 1, 1),
-                    grad_in=alb_buf,
-                    grad_out=self._laplace_scratch_alb,
-                    offset=int(a_off),
-                    dims=spy.uint3(dims[0], dims[1], dims[2]),
-                    channels=3,
-                    alpha=a,
-                    command_encoder=cmd,
-                )
-                self._media_tools_mod.copy_raw_floats.dispatch(
-                    thread_count=spy.uint3(a_cnt, 1, 1),
-                    src=self._laplace_scratch_alb,
-                    dst=alb_buf,
-                    offset=int(a_off),
-                    count=int(a_cnt),
-                    command_encoder=cmd,
-                )
+                    self._laplace_fks.clear()
+                a_cnt = int(vol.num_albedo_floats)
+                akey = ("alb", i, vol_gen)
+                apair = self._laplace_fks.get(akey)
+                if apair is None:
+                    a_off = int(bundle.albedo_offset(i))
+                    fk_lap_a = FastKernel.from_module(self._device, self._media_tools_mod, "laplace_precond_dense_grad", tg=(64, 1, 1))
+                    fk_lap_a.bind(
+                        grad_in=alb_buf, grad_out=self._laplace_scratch_alb,
+                        offset=a_off, dims=spy.uint3(dims[0], dims[1], dims[2]), channels=3,
+                    )
+                    fk_cpy_a = FastKernel.from_module(self._device, self._media_tools_mod, "copy_raw_floats", tg=(64, 1, 1))
+                    fk_cpy_a.bind(src=self._laplace_scratch_alb, dst=alb_buf, offset=a_off, count=a_cnt)
+                    apair = (fk_lap_a, fk_cpy_a)
+                    self._laplace_fks[akey] = apair
+                fk_lap_a, fk_cpy_a = apair
+                fk_lap_a.ep_cur["alpha"] = a
+                fk_lap_a.dispatch_threads(cmd, a_cnt)
+                fk_cpy_a.dispatch_threads(cmd, a_cnt)
 
     def step(
         self,

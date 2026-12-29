@@ -31,6 +31,7 @@ from .quantization import (
     ProgressivePrecisionSchedule,
     QuantizedGradCompressor,
 )
+from .adaptive import AdaptiveVolume, BRICK_RES, NODE_EMPTY, NODE_LEAF
 from .volume import HeterogeneousVolume, VolumeBundle
 
 
@@ -74,13 +75,18 @@ class Fast10sConfig:
     table_size: int = 16384
     table_lr: float = 0.03
     mlp_lr: float = 0.008
-    mlp_optimizer: str = "adam"
-    muon_lr: float = 0.025
+    mlp_optimizer: str = "muon"
+    muon_lr: float = 0.0375
     muon_beta: float = 0.95
     voxel_lr: float = 0.06
     albedo_lr: float = 0.025
     voxel_eps: float = 1e-4         # Prevents single-ray MC noise spikes on sparse 128^3 voxels!
     polish_lr_factor: float = 0.25  # Gentle FP32 voxel polish after Permuto-MLP handoff
+    # Sparse AdaptiveVolume brick pruning on coarse -> fine promotion
+    use_sparse_adaptive_promote: bool = True
+    sparse_prune_extinction: float = 0.03  # Scale-invariant optical depth threshold: prune blocks with max(sigma_t)*scale <= thresh
+    sparse_dilate_bricks: int = 1       # 3x3x3 safety halo in bricks so silhouettes are never clipped
+    sparse_max_active_ratio: float = 0.52  # Switch to AdaptiveVolume only when pruning >=48% of bricks
 
 
 class FastVolpath10s:
@@ -119,6 +125,85 @@ class FastVolpath10s:
             majorant_cell_factor=8,
         )
         return VolumeBundle(self.device, [vol])
+
+    def _make_dummy_adaptive_bundle(self, target_res: int) -> VolumeBundle:
+        cfg = self.config
+        R = target_res // BRICK_RES
+        n_nodes = R * R * R
+        types = np.zeros(n_nodes, dtype=np.uint8)
+        indices = np.zeros(n_nodes, dtype=np.int64)
+        types[0] = NODE_LEAF
+        indices[0] = 0
+        bricks = np.full((1, BRICK_RES, BRICK_RES, BRICK_RES, 1), cfg.init_sigma, dtype=np.float32)
+        alb_bricks = np.full((1, BRICK_RES, BRICK_RES, BRICK_RES, 3), cfg.init_albedo, dtype=np.float32) if cfg.has_albedo_grid else None
+        vol = AdaptiveVolume(
+            node_types=types,
+            node_indices=indices,
+            bricks=bricks,
+            aabb_min=self.aabb_min,
+            aabb_max=self.aabb_max,
+            root_dims=(R, R, R),
+            max_depth=0,
+            albedo=(cfg.init_albedo,) * 3,
+            scale=cfg.scale,
+            anisotropy=cfg.anisotropy,
+            albedo_bricks=alb_bricks,
+        )
+        return VolumeBundle(self.device, [vol])
+
+    def _build_sparse_adaptive_from_coarse(
+        self,
+        coarse_sigma: np.ndarray,
+        target_res: int,
+    ) -> tuple[AdaptiveVolume | None, float]:
+        cfg = self.config
+        if target_res % BRICK_RES != 0:
+            return None, 1.0
+        R = target_res // BRICK_RES
+        C = int(coarse_sigma.shape[0])
+        if C < R or (C % R) != 0:
+            return None, 1.0
+        f = C // R
+        block_max = coarse_sigma.reshape(R, f, R, f, R, f, -1).max(axis=(1, 3, 5, 6))
+        eff_thresh = float(cfg.sparse_prune_extinction) / max(float(cfg.scale), 1e-6)
+        occ = block_max > eff_thresh
+        # Separable 3x3x3 morphological dilation (exact box halo of radius `sparse_dilate_bricks`)
+        for _ in range(max(int(cfg.sparse_dilate_bricks), 0)):
+            p = np.pad(occ, ((1, 1), (0, 0), (0, 0)), constant_values=False)
+            occ = p[:-2] | p[1:-1] | p[2:]
+            p = np.pad(occ, ((0, 0), (1, 1), (0, 0)), constant_values=False)
+            occ = p[:, :-2, :] | p[:, 1:-1, :] | p[:, 2:, :]
+            p = np.pad(occ, ((0, 0), (0, 0), (1, 1)), constant_values=False)
+            occ = p[:, :, :-2] | p[:, :, 1:-1] | p[:, :, 2:]
+        n_total = R * R * R
+        n_active = int(occ.sum())
+        ratio = float(n_active) / float(max(n_total, 1))
+        if n_active <= 0 or ratio > float(cfg.sparse_max_active_ratio):
+            return None, ratio
+        flat_occ = occ.reshape(-1)
+        types = np.where(flat_occ, NODE_LEAF, NODE_EMPTY).astype(np.uint8)
+        indices = np.zeros(n_total, dtype=np.int64)
+        indices[flat_occ] = np.arange(n_active, dtype=np.int64)
+        bricks = np.full((n_active, BRICK_RES, BRICK_RES, BRICK_RES, 1), cfg.init_sigma, dtype=np.float32)
+        alb_bricks = (
+            np.full((n_active, BRICK_RES, BRICK_RES, BRICK_RES, 3), cfg.init_albedo, dtype=np.float32)
+            if cfg.has_albedo_grid
+            else None
+        )
+        vol = AdaptiveVolume(
+            node_types=types,
+            node_indices=indices,
+            bricks=bricks,
+            aabb_min=self.aabb_min,
+            aabb_max=self.aabb_max,
+            root_dims=(R, R, R),
+            max_depth=0,
+            albedo=(cfg.init_albedo,) * 3,
+            scale=cfg.scale,
+            anisotropy=cfg.anisotropy,
+            albedo_bricks=alb_bricks,
+        )
+        return vol, ratio
 
     def _make_trainer_cfg(self, *, laplace_alpha: float = 0.0, quant_bits: int = 0) -> FastTrainerConfig:
         cfg = self.config
@@ -179,6 +264,24 @@ class FastVolpath10s:
         if trainer_fine is not trainer_coarse:
             trainer_fine.warmup_precisions((4, 0) if cfg.use_progressive_quant else (0,))
 
+        # Pre-warm sparse AdaptiveVolume trainer pipeline BEFORE wall-clock timer starts!
+        can_sparse_promote = (
+            use_coarse
+            and cfg.use_sparse_adaptive_promote
+            and (cfg.target_res % BRICK_RES == 0)
+            and (start_res >= (cfg.target_res // BRICK_RES))
+            and (start_res % (cfg.target_res // BRICK_RES) == 0)
+        )
+        vols_adapt: VolumeBundle | None = None
+        trainer_adapt: FastVolpathTrainer | None = None
+        if can_sparse_promote:
+            vols_adapt = self._make_dummy_adaptive_bundle(cfg.target_res)
+            trainer_adapt = FastVolpathTrainer(
+                self.device, self.scene, self.train_cams, self.train_targets, vols_adapt,
+                config=self._make_trainer_cfg(laplace_alpha=0.0, quant_bits=0),
+            )
+            trainer_adapt.warmup_precisions((0,))
+
         reparam: PermutoMLPReparam | None = None
         grad_comp_coarse: QuantizedGradCompressor | None = None
         grad_comp_fine: QuantizedGradCompressor | None = None
@@ -204,6 +307,18 @@ class FastVolpath10s:
             reparam.record_materialize(cmd_w, refresh_majorants=True)
             self.device.submit_command_buffer(cmd_w.finish())
             self.device.wait()
+            if vols_adapt is not None:
+                # Warm up adaptive Permuto materialize + compact backward pipelines before timer starts
+                reparam.bundle = vols_adapt
+                reparam._brick_boe_buf = None
+                cmd_wa = self.device.create_command_encoder()
+                reparam.record_materialize(cmd_wa, refresh_majorants=True)
+                reparam.record_backward(cmd_wa, zero_voxel_grad=True)
+                self.device.submit_command_buffer(cmd_wa.finish())
+                self.device.wait()
+                reparam.zero_neural_grads()
+                reparam.bundle = vols_coarse
+                reparam._brick_boe_buf = None
 
         if cfg.use_quant_grads and cfg.use_progressive_quant:
             grad_comp_coarse = QuantizedGradCompressor(vols_coarse, 0, bits=4)
@@ -249,26 +364,63 @@ class FastVolpath10s:
         promoted_to_fine = not use_coarse
         handed_off_to_voxel = not cfg.use_permuto_mlp
         stage_label = "permuto_coarse" if use_coarse else ("permuto_fine" if cfg.use_permuto_mlp else "voxel_fp32")
+        sparse_brick_ratio = 1.0
+        used_sparse_adaptive = False
 
-        while elapsed < cfg.budget_s:
+        # 2-in-flight async command buffer pipelining: overlap CPU recording of chunk k+1
+        # with GPU execution of chunk k (eliminates CPU-GPU serialization bubbles!).
+        t_wall_start = time.perf_counter()
+        eval_overhead_s = 0.0
+        pending_submit: Any = None
+        pending_iters = 0
+
+        def _drain_pending() -> None:
+            nonlocal pending_submit, pending_iters, total_iters
+            if pending_submit is not None:
+                self.device.wait_for_submit(pending_submit)
+                total_iters += pending_iters
+                pending_submit = None
+                pending_iters = 0
+
+        while True:
+            elapsed = (time.perf_counter() - t_wall_start) - eval_overhead_s
+            if elapsed >= cfg.budget_s:
+                break
             prog = min(elapsed / max(cfg.budget_s, 1e-6), 1.0)
             st = sched.query(prog)
 
-            # Seamless continuous Permuto-MLP promotion from coarse_res -> target_res
+            # Seamless continuous Permuto-MLP promotion from coarse_res -> sparse AdaptiveVolume or dense target_res
             if (not promoted_to_fine) and (prog >= cfg.coarse_fraction):
+                _drain_pending()
                 assert reparam is not None
-                t_p0 = time.perf_counter()
+                if can_sparse_promote and vols_adapt is not None and trainer_adapt is not None:
+                    coarse_sig = vols_coarse.read_params(0)
+                    sparse_vol, sparse_brick_ratio = self._build_sparse_adaptive_from_coarse(coarse_sig, cfg.target_res)
+                    if sparse_vol is not None:
+                        vols_adapt.volumes[0] = sparse_vol
+                        vols_adapt.upload()
+                        vols_fine = vols_adapt
+                        trainer_fine = trainer_adapt
+                        grad_comp_fine = None
+                        opt_fine = GPUVolumeOptimizer(
+                            vols_fine,
+                            lr=vox_lr_eff,
+                            eps=cfg.voxel_eps,
+                            min_value=0.0,
+                            max_value=cfg.max_sigma,
+                            albedo_lr=alb_lr_eff,
+                        )
+                        used_sparse_adaptive = True
                 reparam.bundle = vols_fine
                 reparam._brick_boe_buf = None
                 reparam.materialize(active_levels=st.active_levels, quant_bits=0, refresh_majorants=True, wait=True)
-                elapsed += time.perf_counter() - t_p0
                 promoted_to_fine = True
-                stage_label = "permuto_fine"
+                stage_label = "permuto_fine_sparse" if used_sparse_adaptive else "permuto_fine"
 
             # Seamless zero-loss-jump handoff from Permuto-MLP -> FP32 direct voxel polish
             if (not handed_off_to_voxel) and (prog >= cfg.permuto_fraction) and (cfg.permuto_fraction < 0.999):
+                _drain_pending()
                 assert reparam is not None
-                t_h0 = time.perf_counter()
                 if not promoted_to_fine:
                     reparam.bundle = vols_fine
                     reparam._brick_boe_buf = None
@@ -277,21 +429,21 @@ class FastVolpath10s:
                 vols_fine.zero_grad()
                 opt_fine.reset_state()
                 self.device.wait()
-                elapsed += time.perf_counter() - t_h0
                 handed_off_to_voxel = True
                 stage_label = "voxel_polish_fp32"
 
             active_trainer = trainer_fine if promoted_to_fine else trainer_coarse
             active_grad_comp = grad_comp_fine if promoted_to_fine else grad_comp_coarse
-            qbits = st.volume_bits if (cfg.use_progressive_quant and not handed_off_to_voxel) else 0
+            is_adapt_active = promoted_to_fine and used_sparse_adaptive
+            qbits = st.volume_bits if (cfg.use_progressive_quant and not handed_off_to_voxel and not is_adapt_active) else 0
             active_trainer.set_volume_quant_bits(qbits)
 
-            # Record `chunk_steps` consecutive steps in ONE Vulkan CommandEncoder (zero CPU-GPU bubble!)
+            # Record `chunk_steps` consecutive steps into ONE Vulkan CommandEncoder WHILE GPU runs prev chunk!
             n_chunk = int(cfg.chunk_steps)
-            t0 = time.perf_counter()
+            step_base = total_iters + pending_iters
             cmd = self.device.create_command_encoder()
             for k in range(n_chunk):
-                step_i = total_iters + k
+                step_i = step_base + k
                 if not handed_off_to_voxel:
                     assert reparam is not None
                     p_stage = min(prog / max(cfg.permuto_fraction, 1e-6), 1.0)
@@ -302,7 +454,6 @@ class FastVolpath10s:
                     if cfg.use_quant_grads and st.grad_bits == 4 and active_grad_comp is not None:
                         active_grad_comp.record_compress(cmd, rng_seed=step_i + 17, zero_raw=True)
                         active_grad_comp.record_decompress(cmd)
-                    # Seamless QAT FP4 (4-bit log-spaced) table STE during early phase (levels 0.0075..0.48)
                     tbl_qbits = 4 if (cfg.use_progressive_quant and st.table_bits in (2, 4) and step_i >= 20) else 0
                     tbl_qscale = 0.03
                     reparam.record_step(
@@ -315,7 +466,6 @@ class FastVolpath10s:
                         refresh_majorants=True,
                     )
                 else:
-                    # Direct FP32 voxel polish with gentle LR, high Adam eps, & decaying 3D Laplacian
                     p_pol = min(
                         max((prog - (cfg.permuto_fraction if cfg.use_permuto_mlp else 0.0))
                             / max(1.0 - (cfg.permuto_fraction if cfg.use_permuto_mlp else 0.0), 1e-6), 0.0),
@@ -328,18 +478,28 @@ class FastVolpath10s:
                         active_trainer.record_laplace_precond(cmd, alpha=cur_alpha)
                     opt_fine.record_step(cmd, zero_grad=True, refresh_majorants=True, lr_scale=lr_s)
 
-            self.device.submit_command_buffer(cmd.finish())
-            self.device.wait()
-            elapsed += time.perf_counter() - t0
-            total_iters += n_chunk
+            cb = cmd.finish()
+            # Wait for previous in-flight chunk ONLY after recording is done -> max 1 GPU chunk in flight!
+            _drain_pending()
+            pending_submit = self.device.submit_command_buffer(cb)
+            pending_iters = n_chunk
 
-            while next_cp < len(cps) and elapsed >= cps[next_cp]:
-                cp_t = cps[next_cp]
-                if eval_callback is not None:
-                    active_vols = vols_fine if promoted_to_fine else vols_coarse
-                    psnr = eval_callback(active_vols)
-                    trace.append(dict(t=round(elapsed, 3), target_t=cp_t, it=total_iters, stage=stage_label, held_psnr=round(psnr, 3)))
-                next_cp += 1
+            elapsed = (time.perf_counter() - t_wall_start) - eval_overhead_s
+            if next_cp < len(cps) and elapsed >= cps[next_cp]:
+                _drain_pending()
+                elapsed = (time.perf_counter() - t_wall_start) - eval_overhead_s
+                t_ev0 = time.perf_counter()
+                while next_cp < len(cps) and elapsed >= cps[next_cp]:
+                    cp_t = cps[next_cp]
+                    if eval_callback is not None:
+                        active_vols = vols_fine if promoted_to_fine else vols_coarse
+                        psnr = eval_callback(active_vols)
+                        trace.append(dict(t=round(elapsed, 3), target_t=cp_t, it=total_iters, stage=stage_label, held_psnr=round(psnr, 3)))
+                    next_cp += 1
+                eval_overhead_s += time.perf_counter() - t_ev0
+
+        _drain_pending()
+        elapsed = (time.perf_counter() - t_wall_start) - eval_overhead_s
 
         # Ensure final volume is materialized at target_res in full FP32
         if cfg.use_permuto_mlp and not handed_off_to_voxel and reparam is not None:
@@ -354,6 +514,8 @@ class FastVolpath10s:
             iters=total_iters,
             ms_per_iter=round((elapsed / max(total_iters, 1)) * 1e3, 3),
             cull_ratio=round(trainer_fine.cull_ratio, 4),
+            sparse_adaptive=used_sparse_adaptive,
+            sparse_brick_ratio=round(sparse_brick_ratio, 4),
             final_held_psnr=round(final_psnr, 3),
             trace=trace,
         )
