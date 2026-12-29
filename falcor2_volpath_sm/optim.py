@@ -221,29 +221,45 @@ class GPUVolumeOptimizer:
 
     # ------------------------------------------------------------------ step
 
-    def step(self) -> None:
-        """One Adam update of all optimized ranges in place, then a majorant refresh.
-
-        Recorded into one command encoder and submitted without waiting; later GPU work on the
-        same device (renders, readbacks) is ordered after it.
-        """
+    def record_step(
+        self,
+        cmd: spy.CommandEncoder,
+        *,
+        zero_grad: bool = False,
+        refresh_majorants: bool = True,
+        lr_scale: float = 1.0,
+    ) -> None:
+        """Record one in-place Adam update (and optional fused zero_grad + majorant refresh)
+        into an existing `CommandEncoder` with zero extra submission or synchronization."""
         self._check_bundle()
         self.t += 1
         bc1 = 1.0 - self.beta1**self.t
         bc2 = 1.0 - self.beta2**self.t
         bundle = self.bundle
         groups = {
-            "sigma_t": (bundle.grid_data_buffer, bundle.grid_grad_buffer, self.lr, self.min_value, self.max_value),
-            "albedo": (bundle.albedo_data_buffer, bundle.albedo_grad_buffer, self.albedo_lr, self.albedo_min, self.albedo_max),
+            "sigma_t": (
+                bundle.grid_data_buffer,
+                bundle.grid_grad_buffer,
+                self.lr * lr_scale,
+                self.min_value,
+                self.max_value,
+            ),
+            "albedo": (
+                bundle.albedo_data_buffer,
+                bundle.albedo_grad_buffer,
+                self.albedo_lr * lr_scale,
+                self.albedo_min,
+                self.albedo_max,
+            ),
         }
-        cmd = self._device.create_command_encoder()
+        kernel = self._module.adam_step_fused_zero if zero_grad else self._module.adam_step
         for f in FIELDS:
             params, grads, lr, lo, hi = groups[f]
             m, v = self._moments[f]
             for _, begin, count in self._ranges[f]:
                 if count <= 0:
                     continue
-                self._module.adam_step.dispatch(
+                kernel.dispatch(
                     thread_count=spy.uint3(count, 1, 1),
                     params=params,
                     grads=grads,
@@ -251,7 +267,7 @@ class GPUVolumeOptimizer:
                     moment2=v,
                     begin=int(begin),
                     count=int(count),
-                    lr=lr,
+                    lr=float(lr),
                     beta1=self.beta1,
                     beta2=self.beta2,
                     eps=self.eps,
@@ -261,5 +277,15 @@ class GPUVolumeOptimizer:
                     max_value=hi,
                     command_encoder=cmd,
                 )
-        bundle.refresh_majorants(cmd, self.volume_indices)
+        if refresh_majorants:
+            bundle.refresh_majorants(cmd, self.volume_indices)
+
+    def step(self, *, zero_grad: bool = False, lr_scale: float = 1.0) -> None:
+        """One Adam update of all optimized ranges in place, then a majorant refresh.
+
+        Recorded into one command encoder and submitted without waiting; later GPU work on the
+        same device (renders, readbacks) is ordered after it.
+        """
+        cmd = self._device.create_command_encoder()
+        self.record_step(cmd, zero_grad=zero_grad, refresh_majorants=True, lr_scale=lr_scale)
         self._device.submit_command_buffer(cmd.finish())

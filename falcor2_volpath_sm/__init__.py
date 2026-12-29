@@ -6,6 +6,16 @@ from .adaptive import AdaptiveVolume
 from .autograd import VolumeAdamOptimizer, make_torch_render_function
 from .device import SLANG_DIR, create_device, get_slang_include_paths
 from .optim import GPUVolumeOptimizer
+from .fast10s_engine import Fast10sConfig, FastVolpath10s
+from .fast_trainer import FastTrainerConfig, FastVolpathTrainer, compute_aabb_active_pixels
+from .permuto_reparam import PermutoMLPReparam, PermutoReparamConfig
+from .profiler import GPUProfiler, ProfileSummary
+from .quantization import (
+    PrecisionStage,
+    ProgressivePrecisionSchedule,
+    QuantizedGradCompressor,
+    QuantizedVolumeCache,
+)
 from .topology import (
     BrickStatsTracker,
     TopologyPolicy,
@@ -67,6 +77,19 @@ __all__ = [
     "PRBVolpathSMNode",
     "VolumeAdamOptimizer",
     "GPUVolumeOptimizer",
+    "GPUProfiler",
+    "ProfileSummary",
+    "FastTrainerConfig",
+    "FastVolpathTrainer",
+    "compute_aabb_active_pixels",
+    "PermutoReparamConfig",
+    "PermutoMLPReparam",
+    "PrecisionStage",
+    "ProgressivePrecisionSchedule",
+    "QuantizedVolumeCache",
+    "QuantizedGradCompressor",
+    "Fast10sConfig",
+    "FastVolpath10s",
     "make_torch_render_function",
     "add_look_at_camera",
     "make_mitsuba_pr1939_scene",

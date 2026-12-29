@@ -3,6 +3,12 @@
 
 module volume;
 
+__exported import volpath_sm.quantized_volume;
+
+/// Compile-time quantization mode for dense volume lookups: 0 = FP32 (default), 2 = bit-packed INT2, 4 = bit-packed INT4.
+public extern static const bool USE_QUANT_VOLUME = false;
+public extern static const bool USE_QUANT_INT2 = false;
+
 /// Link-time constant (set like HAS_SCENE_GEOMETRY via the kernels' `constants`). False removes
 /// all adaptive-brick-tree code from the kernels, which keeps the dense path as fast as before
 /// adaptive media existed; adaptive volumes then render as empty. Defaults to true, so every
@@ -555,7 +561,12 @@ public float3 medium_eval_sigma_t(MediaData media, const VolumeDesc vol, const f
         x = l;
         dims = uint3(ADAPTIVE_BRICK_DIM);
     }
-    float3 val = trilinear_block_eval(media.grid_data, base, dims, vol.grid_channels, x);
+    float3 val;
+    if (USE_QUANT_VOLUME && !adaptive && vol.grid_channels == 1u) {
+        val = trilinear_quant_eval_sigma(dims, x, USE_QUANT_INT2 ? 2u : 4u);
+    } else {
+        val = trilinear_block_eval(media.grid_data, base, dims, vol.grid_channels, x);
+    }
     return max(val * vol.scale, float3(0.0));
 }
 
@@ -638,7 +649,13 @@ public void medium_eval_sigma_t_albedo(
         return;
     }
     float3 val;
-    trilinear_block_eval_pair(media.grid_data, base, vol.grid_channels, media.albedo_data, albedo_base, dims, x, val, albedo);
+    if (USE_QUANT_VOLUME && vol.medium_type == MEDIUM_TYPE_HETEROGENEOUS && vol.grid_channels == 1u) {
+        uint qbits = USE_QUANT_INT2 ? 2u : 4u;
+        val = trilinear_quant_eval_sigma(dims, x, qbits);
+        albedo = trilinear_quant_eval_albedo(dims, x, qbits);
+    } else {
+        trilinear_block_eval_pair(media.grid_data, base, vol.grid_channels, media.albedo_data, albedo_base, dims, x, val, albedo);
+    }
     sigma_t = max(val * vol.scale, float3(0.0));
 }
 

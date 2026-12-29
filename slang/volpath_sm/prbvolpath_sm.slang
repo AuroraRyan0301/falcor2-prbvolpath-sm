@@ -52,36 +52,36 @@ public struct IntegratorSettings
     public uint _pad2;
 };
 
-static const float MED_BOUNDARY_EPS = 1e-5;
-static const float SHADOW_END_EPS = 1e-4;
+public static const float MED_BOUNDARY_EPS = 1e-5;
+public static const float SHADOW_END_EPS = 1e-4;
 
 /// State used when re-entering primal path tracing as a suffix path
 /// spawned from a sample-matching gradient probe.
-struct SuffixInit
+public struct SuffixInit
 {
-    bool is_suffix;
-    uint depth;
-    int medium_idx;
-    float3 last_scatter_pos;
-    float3 last_scatter_normal;
-    float last_scatter_pdf;
-    uint channel;
-    bool specular_chain;
+    public bool is_suffix;
+    public uint depth;
+    public int medium_idx;
+    public float3 last_scatter_pos;
+    public float3 last_scatter_normal;
+    public float last_scatter_pdf;
+    public uint channel;
+    public bool specular_chain;
 };
 
 /// Result of querying Falcor2's hardware TLAS (`g_scene.tlas`).
-struct SceneHit
+public struct SceneHit
 {
-    bool valid;
-    bool is_area_light;
-    float t;
-    uint geom_id;
-    uint prim_idx;
-    float2 bary;
+    public bool valid;
+    public bool is_area_light;
+    public float t;
+    public uint geom_id;
+    public uint prim_idx;
+    public float2 bary;
 };
 
 /// Hardware inline RayQuery against Falcor2's `g_scene.tlas`.
-SceneHit trace_scene_ray(const Ray ray, const uint has_scene_geometry)
+public SceneHit trace_scene_ray(const Ray ray, const uint has_scene_geometry)
 {
     SceneHit res;
     res.valid = false;
@@ -137,7 +137,7 @@ SceneHit trace_scene_ray(const Ray ray, const uint has_scene_geometry)
 }
 
 /// Hardware inline shadow ray occlusion check against opaque geometry in `g_scene.tlas`.
-bool is_scene_occluded(const Ray ray, const uint has_scene_geometry)
+public bool is_scene_occluded(const Ray ray, const uint has_scene_geometry)
 {
     if (!HAS_SCENE_GEOMETRY || has_scene_geometry == 0u)
         return false;
@@ -153,7 +153,7 @@ bool is_scene_occluded(const Ray ray, const uint has_scene_geometry)
 }
 
 /// Find the volume index containing world point `p`, or -1 if in vacuum.
-int find_containing_volume(const float3 p, MediaData media, const uint volume_count)
+public int find_containing_volume(const float3 p, MediaData media, const uint volume_count)
 {
     for (uint i = 0u; i < volume_count; ++i) {
         if (point_in_aabb(p, media.volumes[i].aabb_min, media.volumes[i].aabb_max))
@@ -163,7 +163,7 @@ int find_containing_volume(const float3 p, MediaData media, const uint volume_co
 }
 
 /// Find the nearest volume bounding box entry along `ray` strictly before `t_max`.
-int find_nearest_volume_entry(
+public int find_nearest_volume_entry(
     const Ray ray,
     const float t_max,
     MediaData media,
@@ -212,21 +212,21 @@ Ray generate_camera_ray(
 }
 
 /// Result of `sample_real_interaction` inner null-collision walk.
-struct WalkResult
+public struct WalkResult
 {
-    bool scattered;
-    float t;
-    float3 p;
-    float3 sigma_t;
-    float3 sigma_s;
-    float3 weight;
-    float scatter_prob;
+    public bool scattered;
+    public float t;
+    public float3 p;
+    public float3 sigma_t;
+    public float3 sigma_s;
+    public float3 weight;
+    public float scatter_prob;
 };
 
 /// Walk along `ray` inside `vol` up to `max_t` until the next real scattering event or escape.
 /// Mirrors `PRBVolpathSMIntegrator.sample_real_interaction` in Mitsuba 3 PR #1939.
 /// For homogeneous media, performs analytic single-step exponential free-flight sampling.
-WalkResult sample_real_interaction(
+public WalkResult sample_real_interaction(
     MediaData media,
     const VolumeDesc vol,
     const Ray ray,
@@ -363,7 +363,7 @@ WalkResult sample_real_interaction(
 /// (for heterogeneous media) and Beer-Lambert (for homogeneous media).
 /// If `accumulate_grad` is true, accumulates the exact shadow-ray transmittance adjoint
 /// `-adj_nee / sigma_n` into `media.grid_grad` at every ratio-tracking collision.
-float3 eval_shadow_transmittance(
+public float3 eval_shadow_transmittance(
     const Ray shadow_ray,
     const uint has_scene_geometry,
     MediaData media,
@@ -448,7 +448,7 @@ float3 eval_shadow_transmittance(
 }
 
 /// Build a shadow ray from a volume or surface vertex to a sampled `LightSample`.
-Ray make_shadow_ray(const float3 pos_ws, const float3 normal_ws, const bool is_surface, const LightSample ls)
+public Ray make_shadow_ray(const float3 pos_ws, const float3 normal_ws, const bool is_surface, const LightSample ls)
 {
     Ray sray;
     if (is_surface) {
@@ -475,7 +475,7 @@ Ray make_shadow_ray(const float3 pos_ws, const float3 normal_ws, const bool is_s
 }
 
 /// Sample emitter and evaluate transmitted radiance (primal or adjoint transmittance).
-float3 sample_emitter_transmitted(
+public float3 sample_emitter_transmitted(
     const float3 pos_ws,
     const float3 normal_ws,
     const bool is_surface,
@@ -517,7 +517,7 @@ float3 sample_emitter_transmitted(
 }
 
 /// Evaluate direct illumination at a medium point `p_ws` using the segment's shared `light_input`.
-float3 probe_direct_medium(
+public float3 probe_direct_medium(
     const VolumeDesc vol,
     const float3 p_ws,
     const float3 wi_ws,
@@ -559,7 +559,7 @@ float3 probe_direct_medium(
 /// Core primal volumetric path tracer.
 /// Used both for primary camera paths (`primal_pass`) and for indirect suffix paths
 /// spawned from sample-matching gradient probes (`adjoint_probes_sm`).
-float3 trace_primal_path(
+public float3 trace_primal_path(
     Ray ray,
     const IntegratorSettings settings,
     MediaData media,

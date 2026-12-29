@@ -474,3 +474,124 @@ void adaptive_brick_stats(
     stats[2u * b] = float4(rs.x, rs.y, rs.z / float(n), albedo ? (ra.y - ra.x) : 0.0);
     stats[2u * b + 1u] = float4(ema_sigma, ema_albedo, g_sigma, g_albedo);
 }
+
+/// Fused Adam step that also zeroes `grads[i]` in place right after loading it,
+/// eliminating a separate `zero_grad()` buffer-clear pass and command barrier.
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void adam_step_fused_zero(
+    uint3 tid : SV_DispatchThreadID,
+    RWStructuredBuffer<float> params,
+    RWByteAddressBuffer grads,
+    RWStructuredBuffer<float> moment1,
+    RWStructuredBuffer<float> moment2,
+    uniform uint begin,
+    uniform uint count,
+    uniform float lr,
+    uniform double beta1,
+    uniform double beta2,
+    uniform float eps,
+    uniform float bias_correction1,
+    uniform float bias_correction2,
+    uniform float min_value,
+    uniform float max_value
+)
+{
+    if (tid.x >= count)
+        return;
+    uint i = begin + tid.x;
+    float g = asfloat(grads.Load(i * 4u));
+    grads.Store(i * 4u, 0u);
+    if (!isfinite(g))
+        g = 0.0;
+    float b1 = float(beta1);
+    float b2 = float(beta2);
+    float one_minus_b1 = float(1.0l - beta1);
+    float one_minus_b2 = float(1.0l - beta2);
+    precise float m = b1 * moment1[i] + one_minus_b1 * g;
+    precise float v = b2 * moment2[i] + one_minus_b2 * (g * g);
+    moment1[i] = m;
+    moment2[i] = v;
+    precise float m_hat = m / bias_correction1;
+    precise float v_hat = v / bias_correction2;
+    precise float p = params[i] - (lr * m_hat) / (sqrt(v_hat) + eps);
+    params[i] = clamp(p, min_value, max_value);
+}
+
+/// 3D 6-neighbor Screened-Laplacian gradient preconditioner (Nicolet et al. 2021 style).
+/// Reads raw dense gradients from `grad_in`, writes P*g = (1 - alpha)*g + (alpha/6)*sum_{N6} g
+/// into `grad_out`. Positive-definite for alpha in [0, 0.5], smoothing sparse voxel noise.
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void laplace_precond_dense_grad(
+    uint3 tid : SV_DispatchThreadID,
+    RWByteAddressBuffer grad_in,
+    RWByteAddressBuffer grad_out,
+    uniform uint offset,
+    uniform uint3 dims,
+    uniform uint channels,
+    uniform float alpha
+)
+{
+    uint n_vox = dims.x * dims.y * dims.z;
+    uint total = n_vox * channels;
+    uint idx = tid.x;
+    if (idx >= total)
+        return;
+
+    uint c = idx % channels;
+    uint v = idx / channels;
+    uint z = v % dims.z;
+    uint rem = v / dims.z;
+    uint y = rem % dims.y;
+    uint x = rem / dims.y;
+
+    uint stride_z = channels;
+    uint stride_y = dims.z * channels;
+    uint stride_x = dims.y * stride_y;
+    uint base = offset + idx;
+
+    float g0 = asfloat(grad_in.Load(base * 4u));
+    if (!isfinite(g0)) g0 = 0.0;
+
+    float sum_n = 0.0;
+    uint xm = (x > 0u) ? (x - 1u) : 0u;
+    uint xp = (x + 1u < dims.x) ? (x + 1u) : (dims.x - 1u);
+    uint ym = (y > 0u) ? (y - 1u) : 0u;
+    uint yp = (y + 1u < dims.y) ? (y + 1u) : (dims.y - 1u);
+    uint zm = (z > 0u) ? (z - 1u) : 0u;
+    uint zp = (z + 1u < dims.z) ? (z + 1u) : (dims.z - 1u);
+
+    uint idx_xm = offset + ((xm * dims.y + y) * dims.z + z) * channels + c;
+    uint idx_xp = offset + ((xp * dims.y + y) * dims.z + z) * channels + c;
+    uint idx_ym = offset + ((x * dims.y + ym) * dims.z + z) * channels + c;
+    uint idx_yp = offset + ((x * dims.y + yp) * dims.z + z) * channels + c;
+    uint idx_zm = offset + ((x * dims.y + y) * dims.z + zm) * channels + c;
+    uint idx_zp = offset + ((x * dims.y + y) * dims.z + zp) * channels + c;
+
+    float g_xm = asfloat(grad_in.Load(idx_xm * 4u)); if (isfinite(g_xm)) sum_n += g_xm;
+    float g_xp = asfloat(grad_in.Load(idx_xp * 4u)); if (isfinite(g_xp)) sum_n += g_xp;
+    float g_ym = asfloat(grad_in.Load(idx_ym * 4u)); if (isfinite(g_ym)) sum_n += g_ym;
+    float g_yp = asfloat(grad_in.Load(idx_yp * 4u)); if (isfinite(g_yp)) sum_n += g_yp;
+    float g_zm = asfloat(grad_in.Load(idx_zm * 4u)); if (isfinite(g_zm)) sum_n += g_zm;
+    float g_zp = asfloat(grad_in.Load(idx_zp * 4u)); if (isfinite(g_zp)) sum_n += g_zp;
+
+    float g_pre = (1.0 - alpha) * g0 + (alpha * (1.0 / 6.0)) * sum_n;
+    grad_out.Store(base * 4u, asuint(g_pre));
+}
+
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void copy_raw_floats(
+    uint3 tid : SV_DispatchThreadID,
+    RWByteAddressBuffer src,
+    RWByteAddressBuffer dst,
+    uniform uint offset,
+    uniform uint count
+)
+{
+    if (tid.x >= count)
+        return;
+    uint addr = (offset + tid.x) * 4u;
+    dst.Store(addr, src.Load(addr));
+}
