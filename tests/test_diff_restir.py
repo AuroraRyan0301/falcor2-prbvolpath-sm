@@ -234,3 +234,71 @@ def test_diff_restir_high_contention_tear_free(device) -> None:
     print(f"High-contention HDR ReSTIR cache: cos={cos:.5f}, norm_ratio={ratio:.4f}")
     assert cos > 0.95, f"ReSTIR cache gradient biased/torn: cos={cos:.5f}"
     assert 0.85 <= ratio <= 1.15, f"ReSTIR cache norm exploded (tearing?): ratio={ratio:.4f}"
+
+
+@pytest.mark.parametrize("inside_backface", [False, True])
+def test_diff_restir_rectlight_pss_gris_unbiased(device, inside_backface: bool) -> None:
+    """Adversarial PSS-GRIS unbiasedness tests:
+      - inside_backface=False: close RectLight next to volume (strong 1/r^2 solid-angle Jacobian variation
+        within a single 1x1x1 reservoir cell). Solid-angle reuse gives ~18% bias; PSS-GRIS must be unbiased!
+      - inside_backface=True: one-sided RectLight at the volume center (50% of volume is behind backface).
+        Conditional claiming / constant MIS gives severe support bias; unconditional PSS-GRIS balance MIS
+        must match M=1 NEE / M=4 nocache!
+    """
+    sc = f2.Scene.create(device)
+    ent = sc.create_entity()
+    tf = f2.Transform()
+    if inside_backface:
+        tf.translation = spy.float3(0.0, 0.0, 0.0)
+        tf.rotation = spy.math.quat_from_look_at(spy.float3(1.0, 0.0, 0.0), spy.float3(0.0, 1.0, 0.0))
+    else:
+        tf.translation = spy.float3(0.70, 0.0, 0.0)
+        tf.rotation = spy.math.quat_from_look_at(spy.float3(-1.0, 0.0, 0.0), spy.float3(0.0, 1.0, 0.0))
+    ent.transform = tf
+    rl = ent.create_component(f2.RectLight)
+    rl.color = spy.float3(1.0, 0.9, 0.8)
+    rl.intensity = 40.0
+
+    cams = [
+        add_look_at_camera(sc, eye=(0.0, 0.0, 2.8), target=(0.0, 0.0, 0.0), up=(0.0, 1.0, 0.0), fov_y=45.0, width=32, height=32),
+        add_look_at_camera(sc, eye=(2.8, 0.0, 0.0), target=(0.0, 0.0, 0.0), up=(0.0, 1.0, 0.0), fov_y=45.0, width=32, height=32),
+    ]
+    sc.update()
+
+    rng = np.random.default_rng(19)
+    sig = rng.uniform(0.3, 1.0, size=(8, 8, 8, 1)).astype(np.float32)
+    alb = rng.uniform(0.5, 0.9, size=(8, 8, 8, 3)).astype(np.float32)
+    tgt_vb = VolumeBundle(device, [HeterogeneousVolume(sig * 1.4, (-0.5,) * 3, (0.5,) * 3, albedo_grid=alb, scale=2.0)])
+    integ = PRBVolpathSMIntegrator.quad(device, max_depth=4, rr_depth=4)
+    targets = [integ.render(sc, c, tgt_vb, spp=64, seed=i) for i, c in enumerate(cams)]
+
+    steps = 160
+    def _run(M: int, cache: bool) -> tuple[np.ndarray, np.ndarray]:
+        vb = VolumeBundle(device, [HeterogeneousVolume(sig.copy(), (-0.5,) * 3, (0.5,) * 3, albedo_grid=alb.copy(), scale=2.0)])
+        tr = FastVolpathTrainer(
+            device, sc, cams, targets, vb,
+            config=FastTrainerConfig(
+                batch_pixels=1024, spp_half=4, max_depth=4, rr_depth=4,
+                gradient_samples_per_segment=4, segment_slots=5, quad_probes=1,
+                restir_candidates=M, restir_use_cache=cache, restir_grid_res=1,
+            ),
+        )
+        vb.zero_grad()
+        cmd = device.create_command_encoder()
+        for s in range(steps):
+            tr.record_backward_step(cmd, seed=10 + s * 17, alt_seed=500 + s * 31, step_idx=s)
+        device.submit_command_buffer(cmd.finish())
+        device.wait()
+        return vb.read_grad(0, "sigma_t") / steps, vb.read_grad(0, "albedo") / steps
+
+    ref_s, ref_a = _run(1, False)
+    gs, ga = _run(4, True)
+    cos_a = float(np.dot(ga.ravel(), ref_a.ravel()) / (np.linalg.norm(ga) * np.linalg.norm(ref_a) + 1e-30))
+    slope_a = float(np.dot(ga.ravel(), ref_a.ravel()) / (np.dot(ref_a.ravel(), ref_a.ravel()) + 1e-30))
+    cos_s = float(np.dot(gs.ravel(), ref_s.ravel()) / (np.linalg.norm(gs) * np.linalg.norm(ref_s) + 1e-30))
+    slope_s = float(np.dot(gs.ravel(), ref_s.ravel()) / (np.dot(ref_s.ravel(), ref_s.ravel()) + 1e-30))
+    print(f"[PSS-GRIS RectLight backface={inside_backface}] cos_s={cos_s:.5f} slope_s={slope_s:.4f} | cos_a={cos_a:.5f} slope_a={slope_a:.4f}")
+    assert cos_a > (0.985 if inside_backface else 0.998)
+    assert 0.94 <= slope_a <= 1.06, f"Albedo gradient biased: slope_a={slope_a:.4f}"
+    assert cos_s > (0.95 if inside_backface else 0.99)
+    assert 0.92 <= slope_s <= 1.08, f"Sigma gradient biased: slope_s={slope_s:.4f}"

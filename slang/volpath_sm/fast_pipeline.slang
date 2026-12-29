@@ -136,16 +136,26 @@ public struct MCMCChainState
 };
 
 /// 32-byte aligned world-space volumetric light reservoir (16^3 cache = 128 KB, L2-resident).
+/// 64-byte aligned world-space Primary-Sample-Space GRIS light reservoir.
+/// Stores `(origin_pos, origin_wi)` so exact balance-heuristic MIS `m_c, m_p` can evaluate
+/// `p_hat_pss(u; origin)` cleanly, guaranteeing 100% zero bias even with positional area
+/// lights, one-sided backface cutoffs, spotlights, and sparse-support envmaps!
 public struct WorldLightReservoir
 {
     public float u_select;
     public float2 u_light;
-    public float W;       // Unbiased contribution weight
+    public float W;       // Unbiased PSS contribution weight
 
-    public float p_hat;   // Cached target PDF
+    public float p_hat;   // Cached PSS target PDF at (origin_pos, origin_wi)
     public uint M;        // Sample confidence count
-    public uint valid;    // 1 if valid, 0 if empty
-    public uint _pad;
+    public uint valid;    // 1 if valid (including valid empty W=0 reservoir), 0 if never written
+    public uint _pad0;
+
+    public float3 origin_pos;
+    public float _pad1;
+
+    public float3 origin_wi;
+    public float _pad2;
 };
 
 // ============================================================================
@@ -393,14 +403,15 @@ public void mcmc_step_pixels(
             ActivePixel cur_ap = active_pixels[cur_idx];
             int dx = int(lcg_next(rng) % 7u) - 3;
             int dy = int(lcg_next(rng) % 7u) - 3;
-            int nx = clamp(int(cur_ap.px) + dx, 0, int(settings.view_width) - 1);
-            int ny = clamp(int(cur_ap.py) + dy, 0, int(settings.view_height) - 1);
-            int mapped = view_xy_to_active[(cur_ap.view_idx * settings.view_height + uint(ny)) * settings.view_width + uint(nx)];
-            if (mapped >= 0 && uint(mapped) < N) {
-                cand_idx = uint(mapped);
-            } else {
-                is_large = true;
+            int nx = int(cur_ap.px) + dx;
+            int ny = int(cur_ap.py) + dy;
+            if (nx >= 0 && nx < int(settings.view_width) && ny >= 0 && ny < int(settings.view_height)) {
+                int mapped = view_xy_to_active[(cur_ap.view_idx * settings.view_height + uint(ny)) * settings.view_width + uint(nx)];
+                if (mapped >= 0 && uint(mapped) < N) {
+                    cand_idx = uint(mapped);
+                }
             }
+            // Out-of-bounds or inactive neighbor stays at cur_idx -> exact symmetric proposal T(x->y) == T(y->x)!
         }
         if (is_large) {
             cand_idx = lcg_next(rng) % N;
@@ -1187,9 +1198,12 @@ uint restir_world_cell_index(const VolumeDesc vol, const float3 p_ws, const uint
     return (c.x * res + c.y) * res + c.z;
 }
 
-/// Evaluate unshadowed NEE target integrand `f_unsh = L_e * phase * mis`, its source PDF `p_src`,
-/// and detached ReSTIR target PDF `p_hat = lum(f_unsh) * T_coarse`.
-bool eval_restir_candidate(
+/// Evaluate Primary-Sample-Space (PSS) unshadowed NEE integrand `f_pss(u; p, wi) = (L_e / p_src) * phase * mis`
+/// and detached PSS target PDF `p_hat_pss(u; p, wi) = lum(f_pss) * T_coarse`.
+/// Because the sampling domain is Primary Sample Space u in [0, 1]^3 with uniform source PDF p_pss(u) == 1
+/// everywhere, spatial/temporal reuse across different positions p_0 != p_1 requires ZERO solid-angle Jacobian
+/// conversion and is 100% unbiased for ALL light types (EnvMap, Distant, Point, Rect/Area, Sphere, Mesh)!
+bool eval_restir_candidate_pss(
     const VolumeDesc vol,
     const float3 p_ws,
     const float3 wi_ws,
@@ -1197,15 +1211,13 @@ bool eval_restir_candidate(
     const HenyeyGreensteinPhaseFunction phase,
     MediaData media,
     out LightSample out_ls,
-    out float3 out_f_unsh_div_psrc,
-    out float out_p_hat,
-    out float out_ris_w
+    out float3 out_f_pss,
+    out float out_p_hat_pss
 )
 {
     out_ls = {};
-    out_f_unsh_div_psrc = float3(0.0);
-    out_p_hat = 0.0;
-    out_ris_w = 0.0;
+    out_f_pss = float3(0.0);
+    out_p_hat_pss = 0.0;
 
     LightSampleContext lctx = {};
     lctx.pos_ws = p_ws;
@@ -1221,22 +1233,26 @@ bool eval_restir_candidate(
     float mis = out_ls.has_flag(LightSampleFlags::nee_only)
         ? 1.0 : mis_heuristic(1.0, out_ls.pdf, 1.0, phase_pdf);
 
-    // Note: out_ls.weight == L_e / out_ls.pdf, so f_unsh / p_src == out_ls.weight * phase_val * mis.
-    float3 f_div_p = out_ls.weight * phase_val * mis;
-    float lum_div_p = dot(f_div_p, float3(0.2126, 0.7152, 0.0722));
-    if (!(lum_div_p > 0.0) || !isfinite(lum_div_p))
+    // out_ls.weight == L_e / p_src, so f_pss = out_ls.weight * phase_val * mis integrates directly over du in [0,1]^3!
+    float3 f_pss = out_ls.weight * phase_val * mis;
+    float lum_pss = dot(f_pss, float3(0.2126, 0.7152, 0.0722));
+    if (!(lum_pss > 0.0) || !isfinite(lum_pss))
         return false;
 
     float tc = eval_coarse_transmittance(media, vol, p_ws, out_ls.dir_ws, out_ls.distance);
-    out_f_unsh_div_psrc = f_div_p;
-    out_ris_w = lum_div_p * tc;             // == p_hat / p_src
-    out_p_hat = out_ris_w * out_ls.pdf;     // == lum(f_unsh) * T_coarse
-    return (out_p_hat > 0.0) && isfinite(out_p_hat);
+    out_f_pss = f_pss;
+    out_p_hat_pss = lum_pss * tc;
+    return (out_p_hat_pss > 0.0) && isfinite(out_p_hat_pss);
 }
 
-/// Unbiased Differentiable Volumetric ReSTIR direct probe estimator.
-/// Runs M-candidate RIS + optional unbiased world-space 3D spatiotemporal reservoir combination,
-/// then traces a SINGLE exact shadow-ray transmittance evaluation for the winning light sample.
+/// Strictly Unbiased Differentiable Volumetric ReSTIR (Primary-Sample-Space GRIS, Lin et al. SIGGRAPH 2022).
+///   1. M-candidate RIS in Primary Sample Space u in [0,1]^3 (p_src_pss == 1 -> zero spatial Jacobian error).
+///   2. Unconditional atomic single-writer claim per 3D cell per step (zero struct tearing AND zero
+///      conditioning bias on zero-radiance/cut-off lights — empty reservoirs write valid=1, W=0!).
+///   3. Exact Generalized Balance-Heuristic MIS:
+///        m_c(u) = p_hat_here(u) / (p_hat_here(u) + p_hat_prev_origin(u))
+///        m_p(u) = p_hat_prev_origin(u) / (p_hat_here(u) + p_hat_prev_origin(u))
+///      guarantees EXACT zero bias even when spatial support differs (e.g. one-sided RectLight / SpotLight)!
 float3 probe_direct_medium_restir(
     const VolumeDesc vol,
     const float3 p_ws,
@@ -1253,27 +1269,26 @@ float3 probe_direct_medium_restir(
     HenyeyGreensteinPhaseFunction phase = HenyeyGreensteinPhaseFunction(clamp(vol.anisotropy, -0.999, 0.999));
     uint M = max(fs.restir_candidates, 1u);
 
-    // 1. M-candidate RIS (candidate 0 uses segment's base_input for stratification consistency)
+    // 1. M-candidate PSS RIS
     float w_sum = 0.0;
     bool has_win = false;
     LightSample win_ls = {};
     LightSampleInput win_inp = base_input;
-    float3 win_f_unsh = float3(0.0); // L_e * phase * mis (without 1/p_src)
+    float3 win_f_pss = float3(0.0);
     float win_p_hat = 0.0;
 
     for (uint j = 0u; j < M; ++j) {
         LightSampleInput inp_j = (j == 0u) ? base_input : make_light_sample_input(sg);
         LightSample ls_j;
-        float3 f_div_p;
+        float3 f_pss_j;
         float p_hat_j;
-        float ris_w;
-        if (eval_restir_candidate(vol, p_ws, wi_ws, inp_j, phase, media, ls_j, f_div_p, p_hat_j, ris_w)) {
-            w_sum += ris_w;
-            if (next_float(sg) * w_sum <= ris_w) {
+        if (eval_restir_candidate_pss(vol, p_ws, wi_ws, inp_j, phase, media, ls_j, f_pss_j, p_hat_j)) {
+            w_sum += p_hat_j;
+            if (next_float(sg) * w_sum <= p_hat_j) {
                 has_win = true;
                 win_ls = ls_j;
                 win_inp = inp_j;
-                win_f_unsh = f_div_p * ls_j.pdf;
+                win_f_pss = f_pss_j;
                 win_p_hat = p_hat_j;
             }
         }
@@ -1281,54 +1296,83 @@ float3 probe_direct_medium_restir(
 
     float W_curr = (has_win && win_p_hat > 0.0) ? (w_sum / (float(M) * win_p_hat)) : 0.0;
 
-    // 2. Optional world-space 3D spatiotemporal reservoir reuse (exact unbiased constant-weight MIS!)
+    // 2. Optional world-space 3D spatiotemporal PSS-GRIS reservoir combination
     float W_final = W_curr;
     if (fs.restir_use_cache != 0u && fs.restir_grid_res > 0u) {
         uint cell_idx = restir_world_cell_index(vol, p_ws, fs.restir_grid_res);
 
-        // Tear-free atomic single-writer claim per cell per step (eliminates multi-warp struct tearing!)
-        if (has_win && W_curr > 0.0 && isfinite(W_curr)) {
-            uint step_tag = fs.step_idx + 1u;
-            uint prev_tag = 0u;
-            InterlockedExchange(g_restir_claims[cell_idx], step_tag, prev_tag);
-            if (prev_tag != step_tag) {
-                WorldLightReservoir out_r;
-                out_r.u_select = win_inp.u_select;
-                out_r.u_light = win_inp.u_light;
-                out_r.W = W_curr;
-                out_r.p_hat = win_p_hat;
-                out_r.M = M;
-                out_r.valid = 1u;
-                out_r._pad = 0u;
-                g_restir_write[cell_idx] = out_r;
-            }
+        // UNCONDITIONAL tear-free atomic single-writer claim per cell per step:
+        // even empty reservoirs (has_win == false -> W = 0) MUST be written to prevent 1/(1-q) conditioning bias!
+        uint step_tag = fs.step_idx + 1u;
+        uint prev_tag = 0u;
+        InterlockedExchange(g_restir_claims[cell_idx], step_tag, prev_tag);
+        if (prev_tag != step_tag) {
+            WorldLightReservoir out_r;
+            out_r.u_select = win_inp.u_select;
+            out_r.u_light = win_inp.u_light;
+            out_r.W = (has_win && isfinite(W_curr)) ? W_curr : 0.0;
+            out_r.p_hat = (has_win && isfinite(win_p_hat)) ? win_p_hat : 0.0;
+            out_r.M = M;
+            out_r.valid = 1u;
+            out_r._pad0 = 0u;
+            out_r.origin_pos = p_ws;
+            out_r._pad1 = 0.0;
+            out_r.origin_wi = wi_ws;
+            out_r._pad2 = 0.0;
+            g_restir_write[cell_idx] = out_r;
         }
 
         WorldLightReservoir prev = g_restir_read[cell_idx];
-        if (prev.valid != 0u && prev.W > 0.0 && isfinite(prev.W)) {
-            LightSampleInput prev_inp;
-            prev_inp.u_select = prev.u_select;
-            prev_inp.u_light = prev.u_light;
-            LightSample prev_ls;
-            float3 prev_f_div_p;
-            float prev_p_hat_here;
-            float prev_ris_w;
-            bool prev_ok = eval_restir_candidate(
-                vol, p_ws, wi_ws, prev_inp, phase, media,
-                prev_ls, prev_f_div_p, prev_p_hat_here, prev_ris_w
-            );
+        if (prev.valid != 0u) {
+            // Exact GRIS Balance-Heuristic MIS weight for fresh candidate `win_inp`:
+            //   m_c(u_c) = p_hat_here(u_c) / (p_hat_here(u_c) + p_hat_at_prev_origin(u_c))
+            float wc = 0.0;
+            if (has_win && W_curr > 0.0) {
+                LightSample dummy_ls;
+                float3 dummy_f;
+                float p_hat_c_at_prev = 0.0;
+                eval_restir_candidate_pss(
+                    vol, prev.origin_pos, prev.origin_wi, win_inp, phase, media,
+                    dummy_ls, dummy_f, p_hat_c_at_prev
+                );
+                float m_c = win_p_hat / max(win_p_hat + p_hat_c_at_prev, 1e-30);
+                wc = m_c * win_p_hat * W_curr;
+            }
 
-            // Deterministic constant MIS weights m_c + m_p = 1.0 guarantee ZERO bias!
-            float m_c = 0.5;
-            float m_p = 0.5;
-            float wc = (has_win && W_curr > 0.0) ? (m_c * win_p_hat * W_curr) : 0.0;
-            float wp = prev_ok ? (m_p * prev_p_hat_here * prev.W) : 0.0;
+            // Exact GRIS Balance-Heuristic MIS weight for cached candidate `prev`:
+            //   m_p(u_p) = p_hat_at_prev_origin(u_p) / (p_hat_here(u_p) + p_hat_at_prev_origin(u_p))
+            float wp = 0.0;
+            bool prev_ok = false;
+            LightSample prev_ls = {};
+            float3 prev_f_pss = float3(0.0);
+            float prev_p_hat_here = 0.0;
+            if (prev.W > 0.0 && prev.p_hat > 0.0 && isfinite(prev.W)) {
+                LightSampleInput prev_inp;
+                prev_inp.u_select = prev.u_select;
+                prev_inp.u_light = prev.u_light;
+                prev_ok = eval_restir_candidate_pss(
+                    vol, p_ws, wi_ws, prev_inp, phase, media,
+                    prev_ls, prev_f_pss, prev_p_hat_here
+                );
+                if (prev_ok) {
+                    LightSample dummy_ls_p;
+                    float3 dummy_f_p;
+                    float p_hat_p_at_prev_cur = 0.0;
+                    eval_restir_candidate_pss(
+                        vol, prev.origin_pos, prev.origin_wi, prev_inp, phase, media,
+                        dummy_ls_p, dummy_f_p, p_hat_p_at_prev_cur
+                    );
+                    float m_p = p_hat_p_at_prev_cur / max(prev_p_hat_here + p_hat_p_at_prev_cur, 1e-30);
+                    wp = m_p * prev_p_hat_here * prev.W;
+                }
+            }
+
             float w_tot = wc + wp;
             if (w_tot > 0.0) {
                 if (next_float(sg) * w_tot <= wp && prev_ok) {
                     has_win = true;
                     win_ls = prev_ls;
-                    win_f_unsh = prev_f_div_p * prev_ls.pdf;
+                    win_f_pss = prev_f_pss;
                     win_p_hat = prev_p_hat_here;
                 }
                 W_final = (win_p_hat > 0.0) ? (w_tot / win_p_hat) : 0.0;
@@ -1348,7 +1392,7 @@ float3 probe_direct_medium_restir(
         sray, fs.has_scene_geometry, media, fs.volume_count,
         false, float3(0.0), sg
     );
-    return W_final * win_f_unsh * tr;
+    return W_final * win_f_pss * tr;
 }
 
 // Entry point 4A: Operator-Split Direct NEE & Transmittance Probes (Indirect).

@@ -450,17 +450,17 @@ class FastVolpathTrainer:
         use_restir = self.config.restir_candidates > 1
         r_res = int(self.config.restir_grid_res) if (use_restir and self.config.restir_use_cache) else 1
         r_count = max(r_res ** 3, 1)
-        zeros_r = np.zeros(r_count * 8, dtype=np.uint32)
+        zeros_r = np.zeros(r_count * 16, dtype=np.uint32)
         self._restir_bufs = [
             dev.create_buffer(
-                size=r_count * 32,
-                struct_size=32,
+                size=r_count * 64,
+                struct_size=64,
                 usage=spy.BufferUsage.unordered_access | spy.BufferUsage.shader_resource,
                 data=zeros_r,
             ),
             dev.create_buffer(
-                size=r_count * 32,
-                struct_size=32,
+                size=r_count * 64,
+                struct_size=64,
                 usage=spy.BufferUsage.unordered_access | spy.BufferUsage.shader_resource,
                 data=zeros_r,
             ),
