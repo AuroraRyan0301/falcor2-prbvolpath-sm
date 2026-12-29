@@ -174,3 +174,54 @@ def test_permuto_mlp_fast_convergence_and_speed(device) -> None:
     print(f"Permuto+MLP 180 steps in {elapsed:.2f}s ({elapsed/180*1e3:.2f} ms/step): held-out PSNR {psnr0:.2f} -> {psnr1:.2f} dB")
     assert psnr1 > psnr0 + 8.0, f"Expected strong PSNR jump, got {psnr0:.2f} -> {psnr1:.2f}"
     assert psnr1 > 34.0, f"Expected held-out PSNR > 34 dB, got {psnr1:.2f}"
+
+
+def test_gpu_muon_newton_schulz_parity(device) -> None:
+    """Verify single-CTA GPU 5-step quintic Newton-Schulz Muon kernel matches CPU reference to <1e-5
+    across rectangular & square 2D matrices (16x32, 32x32, 32x4) and zeroes grads in-place."""
+    import slangpy as spy
+    from falcor2_volpath_sm.media_tools import get_media_tools_module
+
+    mod = get_media_tools_module(device)
+    rng = np.random.default_rng(42)
+
+    for shape in [(16, 32), (32, 32), (32, 4)]:
+        W0 = rng.normal(0.0, 0.2, size=shape).astype(np.float32)
+        G0 = rng.normal(0.0, 0.1, size=shape).astype(np.float32)
+        M0 = rng.normal(0.0, 0.05, size=shape).astype(np.float32)
+        scale = float(0.2 * np.sqrt(max(shape)))
+        lr, beta, wd = 0.03, 0.95, 0.01
+
+        M_ref = beta * M0 + (1.0 - beta) * G0
+        U = (1.0 - beta) * G0 + beta * M_ref
+        X = U.T.copy() if shape[0] > shape[1] else U.copy()
+        X /= np.sqrt(np.sum(X * X) + 1e-14)
+        for _ in range(5):
+            A = X @ X.T
+            B = -4.7750 * A + 2.0315 * (A @ A)
+            X = 3.4445 * X + B @ X
+        upd = X.T if shape[0] > shape[1] else X
+        W_ref = np.clip(W0 * (1.0 - lr * wd) - lr * scale * upd, -10.0, 10.0).astype(np.float32)
+
+        p_buf = device.create_buffer(size=W0.nbytes, struct_size=4, usage=spy.BufferUsage.unordered_access | spy.BufferUsage.copy_source, data=W0.ravel())
+        g_buf = device.create_buffer(size=G0.nbytes, struct_size=4, usage=spy.BufferUsage.unordered_access | spy.BufferUsage.copy_source, data=G0.ravel())
+        m_buf = device.create_buffer(size=M0.nbytes, struct_size=4, usage=spy.BufferUsage.unordered_access | spy.BufferUsage.copy_source, data=M0.ravel())
+
+        cmd = device.create_command_encoder()
+        mod.muon_matrix_step_fused_zero.dispatch(
+            thread_count=spy.uint3(32, 1, 1),
+            params=p_buf, grads=g_buf, moment=m_buf,
+            offset=0, rows=shape[0], cols=shape[1],
+            lr=lr, beta=beta, step_scale=scale, weight_decay=wd,
+            nesterov=1, ns_steps=5, min_value=-10.0, max_value=10.0,
+            command_encoder=cmd,
+        )
+        device.submit_command_buffer(cmd.finish())
+        device.wait()
+
+        W_gpu = p_buf.to_numpy().view(np.float32).reshape(shape)
+        M_gpu = m_buf.to_numpy().view(np.float32).reshape(shape)
+        G_after = g_buf.to_numpy().view(np.float32)
+        assert float(np.max(np.abs(W_gpu - W_ref))) < 1e-5
+        assert float(np.max(np.abs(M_gpu - M_ref))) < 1e-6
+        assert np.all(G_after == 0.0)

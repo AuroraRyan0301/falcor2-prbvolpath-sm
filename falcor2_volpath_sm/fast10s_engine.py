@@ -74,6 +74,9 @@ class Fast10sConfig:
     table_size: int = 16384
     table_lr: float = 0.03
     mlp_lr: float = 0.008
+    mlp_optimizer: str = "adam"
+    muon_lr: float = 0.025
+    muon_beta: float = 0.95
     voxel_lr: float = 0.06
     albedo_lr: float = 0.025
     voxel_eps: float = 1e-4         # Prevents single-ray MC noise spikes on sparse 128^3 voxels!
@@ -189,6 +192,9 @@ class FastVolpath10s:
                     max_scale=float(max(cfg.target_res, 32)),
                     table_lr=cfg.table_lr,
                     mlp_lr=cfg.mlp_lr,
+                    mlp_optimizer=cfg.mlp_optimizer,
+                    muon_lr=cfg.muon_lr,
+                    muon_beta=cfg.muon_beta,
                     init_sigma=cfg.init_sigma,
                     init_albedo=cfg.init_albedo,
                     max_sigma=cfg.max_sigma,

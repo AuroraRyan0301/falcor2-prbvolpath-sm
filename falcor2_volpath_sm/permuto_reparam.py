@@ -48,6 +48,10 @@ class PermutoReparamConfig:
     beta1: float = 0.9
     beta2: float = 0.99
     eps: float = 1e-8
+    mlp_optimizer: str = "adam"     # "adam" | "muon" (W1,W2 on Muon; B1,B2,W3,B3 on Adam) | "muon_all" (W1,W2,W3 on Muon)
+    muon_lr: float = 0.025          # Learning rate for Muon 2D weight matrices (RMS-matched via 0.2*sqrt(max(M,N)))
+    muon_beta: float = 0.95         # Muon Nesterov momentum decay
+    muon_ns_steps: int = 5          # Newton-Schulz orthogonalization iterations
     init_sigma: float = 0.3
     init_albedo: float = 0.5
     max_sigma: float = 5.0
@@ -403,25 +407,76 @@ class PermutoMLPReparam:
             max_value=tbl_bound,
             command_encoder=cmd,
         )
-        # Adam on 2x32 MLP weights (with fused zero_grad!)
-        self._tools.adam_step_fused_zero.dispatch(
-            thread_count=spy.uint3(TOTAL_MLP_FLOATS, 1, 1),
-            params=self._mlp_buf,
-            grads=self._mlp_grad_buf,
-            moment1=self._mlp_m1_buf,
-            moment2=self._mlp_m2_buf,
-            begin=0,
-            count=int(TOTAL_MLP_FLOATS),
-            lr=float(cfg.mlp_lr * lr_scale),
-            beta1=cfg.beta1,
-            beta2=cfg.beta2,
-            eps=cfg.eps,
-            bias_correction1=bc1,
-            bias_correction2=bc2,
-            min_value=-10.0,
-            max_value=10.0,
-            command_encoder=cmd,
-        )
+        # MLP optimizer: Adam (default) or GPU 5-step Newton-Schulz Muon on 2D matrices + Adam on biases
+        if cfg.mlp_optimizer in ("muon", "muon_all"):
+            # Offsets in permuto_mlp.slang: W1[0:512]=(16x32), B1[512:544], W2[544:1568]=(32x32), B2[1568:1600], W3[1600:1728]=(32x4), B3[1728:1732]
+            muon_mats = [(0, 16, 32), (544, 32, 32)]
+            adam_spans = [(512, 32), (1568, 32)]
+            if cfg.mlp_optimizer == "muon_all":
+                muon_mats.append((1600, 32, 4))
+                adam_spans.append((1728, 4))
+            else:
+                adam_spans.append((1600, 132)) # W3 + B3 on Adam
+            for off, rows, cols in muon_mats:
+                # Moonlight / Jordan RMS-matched step scale: 0.2 * sqrt(max(M, N))
+                step_scale = float(0.2 * math.sqrt(max(rows, cols)))
+                self._tools.muon_matrix_step_fused_zero.dispatch(
+                    thread_count=spy.uint3(32, 1, 1),
+                    params=self._mlp_buf,
+                    grads=self._mlp_grad_buf,
+                    moment=self._mlp_m1_buf,
+                    offset=int(off),
+                    rows=int(rows),
+                    cols=int(cols),
+                    lr=float(cfg.muon_lr * lr_scale),
+                    beta=float(cfg.muon_beta),
+                    step_scale=step_scale,
+                    weight_decay=0.0,
+                    nesterov=1,
+                    ns_steps=int(cfg.muon_ns_steps),
+                    min_value=-10.0,
+                    max_value=10.0,
+                    command_encoder=cmd,
+                )
+            for off, cnt in adam_spans:
+                self._tools.adam_step_fused_zero.dispatch(
+                    thread_count=spy.uint3(cnt, 1, 1),
+                    params=self._mlp_buf,
+                    grads=self._mlp_grad_buf,
+                    moment1=self._mlp_m1_buf,
+                    moment2=self._mlp_m2_buf,
+                    begin=int(off),
+                    count=int(cnt),
+                    lr=float(cfg.mlp_lr * lr_scale),
+                    beta1=cfg.beta1,
+                    beta2=cfg.beta2,
+                    eps=cfg.eps,
+                    bias_correction1=bc1,
+                    bias_correction2=bc2,
+                    min_value=-10.0,
+                    max_value=10.0,
+                    command_encoder=cmd,
+                )
+        else:
+            # Adam on 2x32 MLP weights (with fused zero_grad!)
+            self._tools.adam_step_fused_zero.dispatch(
+                thread_count=spy.uint3(TOTAL_MLP_FLOATS, 1, 1),
+                params=self._mlp_buf,
+                grads=self._mlp_grad_buf,
+                moment1=self._mlp_m1_buf,
+                moment2=self._mlp_m2_buf,
+                begin=0,
+                count=int(TOTAL_MLP_FLOATS),
+                lr=float(cfg.mlp_lr * lr_scale),
+                beta1=cfg.beta1,
+                beta2=cfg.beta2,
+                eps=cfg.eps,
+                bias_correction1=bc1,
+                bias_correction2=bc2,
+                min_value=-10.0,
+                max_value=10.0,
+                command_encoder=cmd,
+            )
         # Materialize updated neural volume onto voxel grid + refresh majorants
         self.record_materialize(
             cmd, refresh_majorants=refresh_majorants,

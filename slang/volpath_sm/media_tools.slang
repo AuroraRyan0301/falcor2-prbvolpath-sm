@@ -595,3 +595,131 @@ void copy_raw_floats(
     uint addr = (offset + tid.x) * 4u;
     dst.Store(addr, src.Load(addr));
 }
+
+// ============================================================================
+// GPU Muon Optimizer (MomentUm Orthogonalized by Newton-Schulz, Jordan 2024)
+// Single-CTA (32-thread warp) 5-step quintic Newton-Schulz polar orthogonalizer
+// for compact 2D neural weight matrices (rows, cols <= 32), fused with zero_grad!
+// ============================================================================
+
+groupshared float gs_muon_X[32][32];
+groupshared float gs_muon_A[32][32];
+groupshared float gs_muon_B[32][32];
+
+[shader("compute")]
+[numthreads(32, 1, 1)]
+void muon_matrix_step_fused_zero(
+    uint3 gtid : SV_GroupThreadID,
+    RWStructuredBuffer<float> params,
+    RWByteAddressBuffer grads,
+    RWStructuredBuffer<float> moment,
+    uniform uint offset,
+    uniform uint rows,
+    uniform uint cols,
+    uniform float lr,
+    uniform float beta,
+    uniform float step_scale,
+    uniform float weight_decay,
+    uniform uint nesterov,
+    uniform uint ns_steps,
+    uniform float min_value,
+    uniform float max_value
+)
+{
+    uint lane = gtid.x;
+    bool transposed = (rows > cols);
+    uint R = transposed ? cols : rows; // R <= C <= 32
+    uint C = transposed ? rows : cols;
+
+    float row_sq = 0.0;
+    if (lane < R) {
+        for (uint c = 0u; c < C; ++c) {
+            uint flat = transposed ? (c * cols + lane) : (lane * cols + c);
+            uint idx = offset + flat;
+            float g = asfloat(grads.Load(idx * 4u));
+            grads.Store(idx * 4u, 0u); // Fused zero_grad!
+            if (!isfinite(g)) g = 0.0;
+
+            float m = beta * moment[idx] + (1.0 - beta) * g;
+            moment[idx] = m;
+            float u = (nesterov != 0u) ? ((1.0 - beta) * g + beta * m) : m;
+            gs_muon_X[lane][c] = u;
+            row_sq += u * u;
+        }
+    }
+
+    float total_sq = WaveActiveSum(row_sq);
+    GroupMemoryBarrierWithGroupSync();
+    if (!(total_sq > 1e-24))
+        return;
+
+    float inv_norm = rsqrt(total_sq + 1e-14);
+    if (lane < R) {
+        for (uint c = 0u; c < C; ++c) {
+            gs_muon_X[lane][c] *= inv_norm;
+        }
+    }
+    GroupMemoryBarrierWithGroupSync();
+
+    // Optimal quintic Newton-Schulz coefficients (Jordan et al. 2024)
+    static const float NS_A = 3.4445;
+    static const float NS_B = -4.7750;
+    static const float NS_C = 2.0315;
+
+    for (uint it = 0u; it < ns_steps; ++it) {
+        // A = X @ X^T (R x R)
+        if (lane < R) {
+            for (uint j = 0u; j < R; ++j) {
+                float s = 0.0;
+                for (uint k = 0u; k < C; ++k) {
+                    s = fma(gs_muon_X[lane][k], gs_muon_X[j][k], s);
+                }
+                gs_muon_A[lane][j] = s;
+            }
+        }
+        GroupMemoryBarrierWithGroupSync();
+
+        // B = b * A + c * (A @ A) (R x R)
+        if (lane < R) {
+            for (uint j = 0u; j < R; ++j) {
+                float a2 = 0.0;
+                for (uint k = 0u; k < R; ++k) {
+                    a2 = fma(gs_muon_A[lane][k], gs_muon_A[k][j], a2);
+                }
+                gs_muon_B[lane][j] = fma(NS_C, a2, NS_B * gs_muon_A[lane][j]);
+            }
+        }
+        GroupMemoryBarrierWithGroupSync();
+
+        // X_new = a * X + B @ X (R x C)
+        float xn[32] = {};
+        if (lane < R) {
+            for (uint c = 0u; c < C; ++c) {
+                float s = NS_A * gs_muon_X[lane][c];
+                for (uint k = 0u; k < R; ++k) {
+                    s = fma(gs_muon_B[lane][k], gs_muon_X[k][c], s);
+                }
+                xn[c] = s;
+            }
+        }
+        GroupMemoryBarrierWithGroupSync();
+        if (lane < R) {
+            for (uint c = 0u; c < C; ++c) {
+                gs_muon_X[lane][c] = xn[c];
+            }
+        }
+        GroupMemoryBarrierWithGroupSync();
+    }
+
+    // Apply orthogonalized Muon step (+ optional decoupled weight decay) & clamp
+    if (lane < R) {
+        float decay = 1.0 - lr * weight_decay;
+        float eff_lr = lr * step_scale;
+        for (uint c = 0u; c < C; ++c) {
+            uint flat = transposed ? (c * cols + lane) : (lane * cols + c);
+            uint idx = offset + flat;
+            float p = params[idx] * decay - eff_lr * gs_muon_X[lane][c];
+            params[idx] = clamp(p, min_value, max_value);
+        }
+    }
+}
