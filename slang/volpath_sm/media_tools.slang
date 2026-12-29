@@ -1,0 +1,476 @@
+// SPDX-License-Identifier: Apache-2.0
+// Maintenance and debug compute kernels for participating media (see docs/adaptive_grid.md).
+//
+// Maintenance (used by VolumeBundle): node majorant refresh for adaptive brick trees.
+// Optimization (used by GPUVolumeOptimizer / VolumeBundle.refresh_majorants): in-place Adam step
+// and dense-grid majorant reduction.
+// Debug / test: point evaluation, gradient splatting and majorant-segment traversal through the
+// same medium_* functions the integrator uses, for any medium type.
+
+import volpath_sm.volume;
+
+/// Leaf nodes in [node_begin, node_begin + node_count): majorant = max(max(brick), 0) * majorant_factor.
+/// Empty nodes: 0. Interior nodes are left untouched.
+/// majorant_factor = scale * majorant_scale; `brick_offset` is the volume's absolute float index of brick 0.
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void adaptive_update_leaf_majorants(
+    uint3 tid : SV_DispatchThreadID,
+    RWStructuredBuffer<AdaptiveNode> nodes,
+    StructuredBuffer<float> grid_data,
+    uniform uint node_begin,
+    uniform uint node_count,
+    uniform uint brick_offset,
+    uniform uint channels,
+    uniform float majorant_factor
+)
+{
+    if (tid.x >= node_count)
+        return;
+    uint i = node_begin + tid.x;
+    AdaptiveNode node = nodes[i];
+    uint type = adaptive_node_type(node.info);
+    if (type == ADAPTIVE_NODE_INTERIOR)
+        return;
+    float m = 0.0;
+    if (type == ADAPTIVE_NODE_LEAF) {
+        uint n = ADAPTIVE_BRICK_VOXELS * channels;
+        uint base = brick_offset + adaptive_node_index(node.info) * n;
+        float vmax = 0.0;
+        for (uint k = 0u; k < n; ++k)
+            vmax = max(vmax, grid_data[base + k]);
+        m = vmax * majorant_factor;
+    }
+    nodes[i].majorant = m;
+}
+
+/// Interior nodes in [node_begin, node_begin + node_count): majorant = max of their 8 children.
+/// Dispatch once per depth level, deepest interior level first.
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void adaptive_update_interior_majorants(
+    uint3 tid : SV_DispatchThreadID,
+    RWStructuredBuffer<AdaptiveNode> nodes,
+    uniform uint node_begin,
+    uniform uint node_count
+)
+{
+    if (tid.x >= node_count)
+        return;
+    uint i = node_begin + tid.x;
+    uint info = nodes[i].info;
+    if (adaptive_node_type(info) != ADAPTIVE_NODE_INTERIOR)
+        return;
+    uint first = adaptive_node_index(info);
+    float m = nodes[first].majorant;
+    [unroll]
+    for (uint k = 1u; k < 8u; ++k)
+        m = max(m, nodes[first + k].majorant);
+    nodes[i].majorant = m;
+}
+
+/// sigma_out[i].xyz = medium_eval_sigma_t(positions[i].xyz) of volume `volume_index` (w = 0).
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void debug_eval_points(
+    uint3 tid : SV_DispatchThreadID,
+    uniform MediaData media,
+    uniform uint volume_index,
+    StructuredBuffer<float4> positions,
+    RWStructuredBuffer<float4> sigma_out,
+    uniform uint count
+)
+{
+    uint i = tid.x;
+    if (i >= count)
+        return;
+    VolumeDesc vol = media.volumes[volume_index];
+    sigma_out[i] = float4(medium_eval_sigma_t(media, vol, positions[i].xyz), 0.0);
+}
+
+/// albedo_out[i].xyz = albedo of volume `volume_index` at positions[i].xyz (w = 0), from
+/// medium_eval_sigma_t_albedo: the albedo grid if the volume has one, else the constant albedo.
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void debug_eval_albedo_points(
+    uint3 tid : SV_DispatchThreadID,
+    uniform MediaData media,
+    uniform uint volume_index,
+    StructuredBuffer<float4> positions,
+    RWStructuredBuffer<float4> albedo_out,
+    uniform uint count
+)
+{
+    uint i = tid.x;
+    if (i >= count)
+        return;
+    VolumeDesc vol = media.volumes[volume_index];
+    albedo_out[i] = float4(medium_eval_albedo(media, vol, positions[i].xyz), 0.0);
+}
+
+/// medium_accumulate_grad(positions[i].xyz, d_sigma_t[i].xyz, d_sigma_s[i].xyz) into
+/// media.grid_grad and (for volumes with an albedo grid) media.albedo_grad.
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void debug_accumulate_points_full(
+    uint3 tid : SV_DispatchThreadID,
+    uniform MediaData media,
+    uniform uint volume_index,
+    StructuredBuffer<float4> positions,
+    StructuredBuffer<float4> d_sigma_t,
+    StructuredBuffer<float4> d_sigma_s,
+    uniform uint count
+)
+{
+    uint i = tid.x;
+    if (i >= count)
+        return;
+    VolumeDesc vol = media.volumes[volume_index];
+    medium_accumulate_grad(media, vol, positions[i].xyz, d_sigma_t[i].xyz, d_sigma_s[i].xyz);
+}
+
+/// medium_accumulate_grad(positions[i].xyz, d_sigma_t[i].xyz, d_sigma_s = 0) into media.grid_grad.
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void debug_accumulate_points(
+    uint3 tid : SV_DispatchThreadID,
+    uniform MediaData media,
+    uniform uint volume_index,
+    StructuredBuffer<float4> positions,
+    StructuredBuffer<float4> d_sigma_t,
+    uniform uint count
+)
+{
+    uint i = tid.x;
+    if (i >= count)
+        return;
+    VolumeDesc vol = media.volumes[volume_index];
+    medium_accumulate_grad(media, vol, positions[i].xyz, d_sigma_t[i].xyz, float3(0.0));
+}
+
+/// Safety cap on the number of segments counted per ray.
+static const uint DEBUG_TRACE_MAX_COUNT = 1u << 16u;
+
+/// Ray i: origin = ray_origin_tmin[i].xyz, t_min = .w, dir = ray_dir_tmax[i].xyz, t_max = .w.
+/// Writes up to `max_segments` segments (t0, t1, kappa, 0) to segments[i * max_segments + k] and
+/// the total yielded count (possibly > max_segments) to segment_counts[i].
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void debug_trace_segments(
+    uint3 tid : SV_DispatchThreadID,
+    uniform MediaData media,
+    uniform uint volume_index,
+    StructuredBuffer<float4> ray_origin_tmin,
+    StructuredBuffer<float4> ray_dir_tmax,
+    RWStructuredBuffer<float4> segments,
+    RWStructuredBuffer<uint> segment_counts,
+    uniform uint count,
+    uniform uint max_segments
+)
+{
+    uint i = tid.x;
+    if (i >= count)
+        return;
+    VolumeDesc vol = media.volumes[volume_index];
+    float4 ot = ray_origin_tmin[i];
+    float4 dt = ray_dir_tmax[i];
+    MajorantIterator it = MajorantIterator(media, vol, ot.xyz, dt.xyz, ot.w, dt.w);
+    MajorantSegment seg;
+    uint n = 0u;
+    while (n < DEBUG_TRACE_MAX_COUNT && it.next(seg)) {
+        if (n < max_segments)
+            segments[i * max_segments + n] = float4(seg.t0, seg.t1, seg.kappa, 0.0);
+        ++n;
+    }
+    segment_counts[i] = n;
+}
+
+// ---------------------------------------------------------------------------------------------
+// GPU optimization (docs/adaptive_grid.md, "GPU optimization").
+// Parameters (grid_data), gradients (grid_grad) and Adam moments share one float layout.
+// ---------------------------------------------------------------------------------------------
+
+/// Byte size of one packed VolumeDesc and byte offset of its `majorant` field
+/// (keep in sync with _VOLUME_DESC_STRUCT in falcor2_volpath_sm/volume.py).
+static const uint VOLUME_DESC_BYTES = 112u;
+static const uint VOLUME_DESC_MAJORANT_OFFSET = 44u;
+/// Threads per group of the 1D maintenance kernels below.
+static const uint MEDIA_TOOLS_GROUP_SIZE = 64u;
+
+/// One Adam step on elements [begin, begin + count) of params / grads / moment1 / moment2
+/// (same index in all four buffers). Float32 mirror of VolumeAdamOptimizer.step (autograd.py):
+///   g = isfinite(grad) ? grad : 0
+///   m = beta1 * m + (1 - beta1) * g;  v = beta2 * v + (1 - beta2) * g * g
+///   p = clamp(p - lr * (m / bias_correction1) / (sqrt(v / bias_correction2) + eps), min_value, max_value)
+/// bias_correction_k = 1 - beta_k^t is precomputed by the caller. Gradients are not cleared.
+/// beta1 / beta2 are doubles so that (1 - beta_k) is formed in double precision and then rounded,
+/// as NumPy does with the Python-float betas: from a float32 beta2 = 0.999, 1 - beta2 would be
+/// off by 1.3e-5 relative. Pass Python floats (or float64).
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void adam_step(
+    uint3 tid : SV_DispatchThreadID,
+    RWStructuredBuffer<float> params,
+    RWByteAddressBuffer grads,
+    RWStructuredBuffer<float> moment1,
+    RWStructuredBuffer<float> moment2,
+    uniform uint begin,
+    uniform uint count,
+    uniform float lr,
+    uniform double beta1,
+    uniform double beta2,
+    uniform float eps,
+    uniform float bias_correction1,
+    uniform float bias_correction2,
+    uniform float min_value,
+    uniform float max_value
+)
+{
+    if (tid.x >= count)
+        return;
+    uint i = begin + tid.x;
+    float g = asfloat(grads.Load(i * 4u));
+    if (!isfinite(g))
+        g = 0.0;
+    float b1 = float(beta1);
+    float b2 = float(beta2);
+    float one_minus_b1 = float(1.0l - beta1);
+    float one_minus_b2 = float(1.0l - beta2);
+    // `precise` keeps the NumPy operation order (no FMA contraction).
+    precise float m = b1 * moment1[i] + one_minus_b1 * g;
+    precise float v = b2 * moment2[i] + one_minus_b2 * (g * g);
+    moment1[i] = m;
+    moment2[i] = v;
+    precise float m_hat = m / bias_correction1;
+    precise float v_hat = v / bias_correction2;
+    precise float p = params[i] - (lr * m_hat) / (sqrt(v_hat) + eps);
+    params[i] = clamp(p, min_value, max_value);
+}
+
+groupshared uint gs_dense_reduce_max;
+
+/// Atomic max of asuint(max(x, 0)) over grid_data[begin, begin + count) into 32-bit word `slot`
+/// of scratch. Non-negative floats order like their bit patterns, so a uint atomic max is exact
+/// (float atomic max is not available on all GPUs). NaN and negative values count as 0.
+/// The caller zeroes the scratch word first. One element per thread; the group reduces through
+/// wave ops and groupshared memory and issues at most one global atomic, only when its maximum
+/// exceeds the current value.
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void dense_reduce_max(
+    uint3 tid : SV_DispatchThreadID,
+    StructuredBuffer<float> grid_data,
+    RWByteAddressBuffer scratch,
+    uniform uint slot,
+    uniform uint begin,
+    uniform uint count
+)
+{
+    // 1D dispatch with numthreads(64, 1, 1): the group-local index is tid.x % 64.
+    uint local = tid.x % MEDIA_TOOLS_GROUP_SIZE;
+    uint bits = 0u;
+    if (tid.x < count) {
+        float x = grid_data[begin + tid.x];
+        if (x > 0.0) // false for NaN, -0.0 and negatives
+            bits = asuint(x);
+    }
+    if (local == 0u)
+        gs_dense_reduce_max = 0u;
+    GroupMemoryBarrierWithGroupSync();
+    uint wave_max = WaveActiveMax(bits);
+    if (WaveIsFirstLane() && wave_max != 0u) {
+        uint unused;
+        InterlockedMax(gs_dense_reduce_max, wave_max, unused);
+    }
+    GroupMemoryBarrierWithGroupSync();
+    if (local == 0u) {
+        uint group_max = gs_dense_reduce_max;
+        uint addr = slot * 4u;
+        // Plain load first: most groups cannot raise the maximum and skip the atomic.
+        if (group_max > scratch.Load(addr)) {
+            uint unused;
+            scratch.InterlockedMax(addr, group_max, unused);
+        }
+    }
+}
+
+/// One thread: VolumeDesc[volume_index].majorant = max(asfloat(scratch word slot) * factor,
+/// min_majorant), with factor = scale * majorant_scale. Reproduces
+/// HeterogeneousVolume.compute_majorant(); no other descriptor bytes are written.
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void dense_write_majorant(
+    uint3 tid : SV_DispatchThreadID,
+    RWByteAddressBuffer volume_descs,
+    RWByteAddressBuffer scratch,
+    uniform uint slot,
+    uniform uint volume_index,
+    uniform float factor,
+    uniform float min_majorant
+)
+{
+    if (tid.x != 0u)
+        return;
+    float vmax = asfloat(scratch.Load(slot * 4u));
+    float majorant = max(vmax * factor, min_majorant);
+    volume_descs.Store(volume_index * VOLUME_DESC_BYTES + VOLUME_DESC_MAJORANT_OFFSET, asuint(majorant));
+}
+
+
+/// Dense majorant cell grid (docs/adaptive_grid.md, "Majorants and traversal"); one thread per cell,
+/// dispatch thread_count = cell_count = C.x * C.y * C.z with C = cell_dims = ceil(grid_dims / F).
+/// Cell i = (cx * C.y + cy) * C.z + cz (z fastest):
+///   majorant_grid[cell_offset + i] = max(0, max over channels and voxels v with
+///       v_a in [max(c_a F - 1, 0), min((c_a + 1) F, n_a - 1)] of grid_data[...]) * majorant_factor
+/// with grid_data voxel (x, y, z, ch) at grid_offset + ((x * n_y + y) * n_z + z) * channels + ch and
+/// majorant_factor = float32(scale * majorant_scale). NaN and negative values count as 0; no
+/// min_majorant floor (zero cells are skipped by the iterator). One float32 multiply, so the NumPy
+/// reference (dense_majorant_grid_reference) matches exactly.
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void dense_update_majorant_grid(
+    uint3 tid : SV_DispatchThreadID,
+    StructuredBuffer<float> grid_data,
+    RWStructuredBuffer<float> majorant_grid,
+    uniform uint grid_offset,
+    uniform uint3 grid_dims,
+    uniform uint channels,
+    uniform uint cell_factor,
+    uniform uint3 cell_dims,
+    uniform uint cell_offset,
+    uniform uint cell_count,
+    uniform float majorant_factor
+)
+{
+    uint i = tid.x;
+    if (i >= cell_count)
+        return;
+    uint3 c;
+    c.z = i % cell_dims.z;
+    uint rest = i / cell_dims.z;
+    c.y = rest % cell_dims.y;
+    c.x = rest / cell_dims.y;
+    uint3 lo = c * cell_factor;
+    lo = uint3(max(int3(lo) - int3(1), int3(0)));
+    uint3 hi = min((c + uint3(1u)) * cell_factor, grid_dims - uint3(1u));
+    float m = 0.0;
+    for (uint x = lo.x; x <= hi.x; ++x) {
+        for (uint y = lo.y; y <= hi.y; ++y) {
+            uint row = grid_offset + ((x * grid_dims.y + y) * grid_dims.z + lo.z) * channels;
+            uint n = (hi.z - lo.z + 1u) * channels;
+            for (uint k = 0u; k < n; ++k) {
+                float v = grid_data[row + k];
+                if (v > m) // false for NaN
+                    m = v;
+            }
+        }
+    }
+    majorant_grid[cell_offset + i] = m * majorant_factor;
+}
+
+// ---------------------------------------------------------------------------------------------
+// Per-brick statistics for refinement (docs/adaptive_grid.md, "Adaptivity").
+// ---------------------------------------------------------------------------------------------
+
+/// Threads per brick of adaptive_brick_stats (one workgroup per brick).
+static const uint BRICK_STATS_GROUP_SIZE = 64u;
+/// Per-thread partials: (min sigma, max sigma, sum sigma, sum g_sigma^2) and
+/// (min albedo, max albedo, sum g_albedo^2, unused).
+groupshared float4 gs_brick_sigma[64];
+groupshared float4 gs_brick_albedo[64];
+
+/// Squared gradient element; non-finite values count as 0 (as in adam_step).
+float brick_stats_grad_sq(RWByteAddressBuffer grad, uint float_index)
+{
+    float g = asfloat(grad.Load(float_index * 4u));
+    return isfinite(g) ? g * g : 0.0;
+}
+
+/// Statistics of bricks [0, n_bricks) of one adaptive volume. Dispatch thread_count = n_bricks * 64;
+/// workgroup b handles brick b. Sigma brick b: channels * 512 floats at brick_offset + b * 512 * channels
+/// in grid_data / grid_grad. Albedo brick b (has_albedo != 0): 1536 floats at albedo_offset + b * 1536
+/// in albedo_data / albedo_grad (not read when has_albedo == 0, so 1-float dummies are fine).
+///   stats[2b]     = (min raw sigma, max raw sigma, mean raw sigma, albedo max - min)
+///                   (raw = unscaled, over all voxels and channels; albedo range 0 without albedo)
+///   stats[2b + 1] = (ema_g_sigma, ema_g_albedo, g_sigma, g_albedo)
+///                   g_* = L2 norm of the brick's current gradient (non-finite elements count as 0;
+///                   g_albedo = 0 without albedo), ema = ema_beta * ema + (1 - ema_beta) * g.
+///                   If the stored ema_g_sigma is < 0 (reset sentinel) or NaN, both EMAs restart at g.
+/// Gradients are not cleared.
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void adaptive_brick_stats(
+    uint3 tid : SV_DispatchThreadID,
+    StructuredBuffer<float> grid_data,
+    RWByteAddressBuffer grid_grad,
+    StructuredBuffer<float> albedo_data,
+    RWByteAddressBuffer albedo_grad,
+    RWStructuredBuffer<float4> stats,
+    uniform uint brick_offset,
+    uniform uint albedo_offset,
+    uniform uint n_bricks,
+    uniform uint channels,
+    uniform uint has_albedo,
+    uniform float ema_beta
+)
+{
+    // 1D dispatch with numthreads(64, 1, 1): brick = group index, local = index in the group.
+    uint b = tid.x / BRICK_STATS_GROUP_SIZE;
+    uint local = tid.x % BRICK_STATS_GROUP_SIZE;
+    if (b >= n_bricks)
+        return; // uniform across the group
+
+    const float BIG = 3.402823466e38;
+    uint n = ADAPTIVE_BRICK_VOXELS * channels;
+    uint base = brick_offset + b * n;
+    float4 ps = float4(BIG, -BIG, 0.0, 0.0);
+    for (uint k = local; k < n; k += BRICK_STATS_GROUP_SIZE) {
+        float v = grid_data[base + k];
+        ps.x = min(ps.x, v);
+        ps.y = max(ps.y, v);
+        ps.z += v;
+        ps.w += brick_stats_grad_sq(grid_grad, base + k);
+    }
+    float4 pa = float4(BIG, -BIG, 0.0, 0.0);
+    if (has_albedo != 0u) {
+        uint abase = albedo_offset + b * ADAPTIVE_ALBEDO_BRICK_FLOATS;
+        for (uint k = local; k < ADAPTIVE_ALBEDO_BRICK_FLOATS; k += BRICK_STATS_GROUP_SIZE) {
+            float v = albedo_data[abase + k];
+            pa.x = min(pa.x, v);
+            pa.y = max(pa.y, v);
+            pa.z += brick_stats_grad_sq(albedo_grad, abase + k);
+        }
+    }
+    gs_brick_sigma[local] = ps;
+    gs_brick_albedo[local] = pa;
+    GroupMemoryBarrierWithGroupSync();
+    [unroll]
+    for (uint s = BRICK_STATS_GROUP_SIZE / 2u; s > 0u; s >>= 1u) {
+        if (local < s) {
+            float4 o = gs_brick_sigma[local + s];
+            float4 m = gs_brick_sigma[local];
+            gs_brick_sigma[local] = float4(min(m.x, o.x), max(m.y, o.y), m.z + o.z, m.w + o.w);
+            float4 oa = gs_brick_albedo[local + s];
+            float4 ma = gs_brick_albedo[local];
+            gs_brick_albedo[local] = float4(min(ma.x, oa.x), max(ma.y, oa.y), ma.z + oa.z, 0.0);
+        }
+        GroupMemoryBarrierWithGroupSync();
+    }
+    if (local != 0u)
+        return;
+
+    float4 rs = gs_brick_sigma[0];
+    float4 ra = gs_brick_albedo[0];
+    bool albedo = has_albedo != 0u;
+    float g_sigma = sqrt(rs.w);
+    float g_albedo = albedo ? sqrt(ra.z) : 0.0;
+    float4 prev = stats[2u * b + 1u];
+    float ema_sigma = g_sigma;
+    float ema_albedo = g_albedo;
+    if (prev.x >= 0.0) { // false for the reset sentinel (< 0) and NaN
+        ema_sigma = ema_beta * prev.x + (1.0 - ema_beta) * g_sigma;
+        ema_albedo = ema_beta * prev.y + (1.0 - ema_beta) * g_albedo;
+    }
+    stats[2u * b] = float4(rs.x, rs.y, rs.z / float(n), albedo ? (ra.y - ra.x) : 0.0);
+    stats[2u * b + 1u] = float4(ema_sigma, ema_albedo, g_sigma, g_albedo);
+}

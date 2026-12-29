@@ -48,6 +48,16 @@ integrator.render_backward(vscene.scene, vscene.camera, vscene.volumes, np.full_
 grad = vscene.volumes.read_grad(0)
 ```
 
+### Docker
+
+The image builds Falcor2 from source and runs on the GPU through Vulkan. It needs the NVIDIA Container Toolkit on the host.
+
+```bash
+docker compose build                 # first build compiles Falcor2 and its dependencies; slow
+docker compose run --rm dev pytest   # the repo is bind-mounted at /workspace
+docker compose run --rm dev          # interactive shell
+```
+
 ## Citation
 
 ```bibtex

@@ -124,7 +124,16 @@ class PRBVolpathSMIntegrator:
         """Create standard differential delta-tracking `prbvolpath` baseline."""
         return cls(device, max_depth=max_depth, mode="prb", **kwargs)
 
-    def _prepare_kernels(self, scene: f2.Scene) -> bool:
+    def _prepare_kernels(self, scene: f2.Scene, has_adaptive: bool, has_albedo: bool = False) -> bool:
+        """(Re)build the kernels for `scene`; `has_adaptive` sets the HAS_ADAPTIVE_MEDIA link-time
+        constant (False compiles all adaptive-medium code out, as dense-only scenes need),
+        `has_albedo` sets HAS_ALBEDO_GRIDS (False compiles the albedo-grid code out, keeping the
+        constant-albedo path identical to earlier versions). HAS_DENSE_MAJORANT_GRIDS comes from
+        `self._has_dense_majorant_grid`, set by render / render_backward from the bundle (False
+        compiles the dense majorant-cell traversal out; a dense volume with majorant_cell_factor > 0
+        would then fall back to its global majorant). It is an attribute rather than an argument so
+        the signature stays as before."""
+        has_dense_majorant_grid = bool(getattr(self, "_has_dense_majorant_grid", True))
         self._light_sampler.update(scene)
         has_geom = self._has_scene_geometry(scene)
         module, requirements = self._scene_shader.prepare(scene, self._base_module)
@@ -134,6 +143,9 @@ class PRBVolpathSMIntegrator:
             self._light_sampler.shader_generation,
             requirements,
             has_geom,
+            bool(has_adaptive),
+            bool(has_albedo),
+            bool(has_dense_majorant_grid),
         )
         if cache_key == self._kernel_cache_key:
             return has_geom
@@ -142,7 +154,12 @@ class PRBVolpathSMIntegrator:
             self._light_sampler.shader_specialization_source
             + f"export struct LightSampler : ILightSampler = {self._light_sampler.slang_type_name};\n"
         )
-        constants = {"HAS_SCENE_GEOMETRY": bool(has_geom)}
+        constants = {
+            "HAS_SCENE_GEOMETRY": bool(has_geom),
+            "HAS_ADAPTIVE_MEDIA": bool(has_adaptive),
+            "HAS_ALBEDO_GRIDS": bool(has_albedo),
+            "HAS_DENSE_MAJORANT_GRIDS": bool(has_dense_majorant_grid),
+        }
         type_conformances = list(requirements.type_conformances)
         if not any(tc.interface_name == "IMaterial" for tc in type_conformances):
             type_conformances.append(spy.TypeConformance("IMaterial", "InvalidMaterial", 0))
@@ -262,7 +279,8 @@ class PRBVolpathSMIntegrator:
         if w < 1 or h < 1 or spp < 1:
             raise ValueError("width, height, and spp must be positive")
 
-        has_geom = self._prepare_kernels(scene)
+        self._has_dense_majorant_grid = volumes.has_dense_majorant_grid
+        has_geom = self._prepare_kernels(scene, volumes.has_adaptive, volumes.has_albedo_grid)
         cam_uniforms = camera.calc_uniforms(w, h)
 
         num_pixels = w * h
@@ -280,6 +298,7 @@ class PRBVolpathSMIntegrator:
             data=np.zeros((num_pixels * 4,), dtype=np.float32),
         )
 
+        media = volumes.media_binding()
         cmd = self._device.create_command_encoder()
         sample_offset = 0
         while sample_offset < spp:
@@ -301,9 +320,7 @@ class PRBVolpathSMIntegrator:
                 thread_count=spy.uint3(num_lanes, 1, 1),
                 camera=cam_uniforms,
                 settings=settings,
-                volumes=volumes.volume_buffer,
-                grid_data=volumes.grid_data_buffer,
-                dummy_grad=volumes.grid_grad_buffer,
+                media=media,
                 lane_radiance=self._lane_radiance_buf,
                 image_accum=image_buf,
                 write_lane_state=0,
@@ -356,7 +373,8 @@ class PRBVolpathSMIntegrator:
         else:
             raise ValueError(f"Expected image_grad shape ({h}, {w}, 3|4), got {grad_np.shape}")
 
-        has_geom = self._prepare_kernels(scene)
+        self._has_dense_majorant_grid = volumes.has_dense_majorant_grid
+        has_geom = self._prepare_kernels(scene, volumes.has_adaptive, volumes.has_albedo_grid)
         cam_uniforms = camera.calc_uniforms(w, h)
 
         if zero_grad:
@@ -384,6 +402,7 @@ class PRBVolpathSMIntegrator:
             data=np.zeros((num_pixels * 4,), dtype=np.float32),
         )
 
+        media = volumes.media_binding()
         cmd = self._device.create_command_encoder()
         sample_offset = 0
         while sample_offset < spp:
@@ -408,9 +427,7 @@ class PRBVolpathSMIntegrator:
                 thread_count=spy.uint3(num_lanes, 1, 1),
                 camera=cam_uniforms,
                 settings=settings,
-                volumes=volumes.volume_buffer,
-                grid_data=volumes.grid_data_buffer,
-                dummy_grad=volumes.grid_grad_buffer,
+                media=media,
                 lane_radiance=self._lane_radiance_buf,
                 image_accum=image_buf,
                 write_lane_state=1,
@@ -423,9 +440,7 @@ class PRBVolpathSMIntegrator:
                     thread_count=spy.uint3(num_lanes, 1, 1),
                     camera=cam_uniforms,
                     settings=settings,
-                    volumes=volumes.volume_buffer,
-                    grid_data=volumes.grid_data_buffer,
-                    grid_grad=volumes.grid_grad_buffer,
+                    media=media,
                     lane_radiance=self._lane_radiance_buf,
                     image_grad=grad_buf,
                     records=self._records_buf,
@@ -438,9 +453,7 @@ class PRBVolpathSMIntegrator:
                 self._probes_sm_fn.dispatch(
                     thread_count=spy.uint3(total_records, 1, 1),
                     settings=settings,
-                    volumes=volumes.volume_buffer,
-                    grid_data=volumes.grid_data_buffer,
-                    grid_grad=volumes.grid_grad_buffer,
+                    media=media,
                     records=self._records_buf,
                     lane_reservoir_weight_sum=self._reservoir_buf,
                     total_records=total_records,
@@ -452,9 +465,7 @@ class PRBVolpathSMIntegrator:
                     thread_count=spy.uint3(num_lanes, 1, 1),
                     camera=cam_uniforms,
                     settings=settings,
-                    volumes=volumes.volume_buffer,
-                    grid_data=volumes.grid_data_buffer,
-                    grid_grad=volumes.grid_grad_buffer,
+                    media=media,
                     lane_radiance=self._lane_radiance_buf,
                     image_grad=grad_buf,
                     command_encoder=cmd,
