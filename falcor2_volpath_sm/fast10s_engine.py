@@ -46,8 +46,10 @@ class Fast10sConfig:
     max_depth: int = 6
     rr_depth: int = 5
     gradient_samples_per_segment: int = 4
-    segment_slots: int = 1          # 1 = register-resident linear reservoir (fastest!)
+    segment_slots: int = 1          # 1 = register-resident linear reservoir; max_depth+1 = PR #1939 SM_quad
     quad_probes: int = 1
+    max_compact_records_factor: int = 16
+    estimator: str = "sm"           # "sm" (Sample Matching) or "drt" (SIGGRAPH 2022 DRT)
     loss_type: str = "l2"
     loss_clamp: float = 0.0
     # Pillars toggles (enables clean ablation studies!)
@@ -215,6 +217,8 @@ class FastVolpath10s:
             gradient_samples_per_segment=cfg.gradient_samples_per_segment,
             segment_slots=cfg.segment_slots,
             quad_probes=cfg.quad_probes,
+            max_compact_records_factor=cfg.max_compact_records_factor,
+            estimator=cfg.estimator,  # type: ignore[arg-type]
             loss_type=cfg.loss_type,  # type: ignore[arg-type]
             loss_clamp=cfg.loss_clamp,
             lambda_var=cfg.lambda_var if cfg.use_diffvar else 0.0,

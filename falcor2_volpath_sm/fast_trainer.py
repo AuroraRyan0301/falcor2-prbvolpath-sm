@@ -180,7 +180,8 @@ class FastTrainerConfig:
     use_morton_sort: bool = False         # Optional 1-pass GPU Morton ray-coherence sort (best for out-of-L2 256^3+ grids)
     is_orthographic: bool = False
     ema_beta: float = 0.85
-    max_compact_records_factor: int = 3
+    max_compact_records_factor: int = 16  # Eager quad cap; overflow smoothly falls back to unbiased tail reservoir!
+    estimator: Literal["sm", "drt"] = "sm"  # "sm" = Sample Matching (Yu 2026), "drt" = Official DRT (Nimier-David 2022)
     restir_candidates: int = 1      # 1 = standard NEE, 4 or 8 = Differentiable Volumetric ReSTIR
     restir_use_cache: bool = False  # True = enable world-space 3D spatiotemporal reservoir cache
     restir_grid_res: int = 16
@@ -325,7 +326,10 @@ class FastVolpathTrainer:
         # Shader compilation & specialization caches
         self._scene_shader = SceneShaderHelper(device)
         self._light_sampler = f2.PowerLightSampler()
-        self._base_module = spy.Module.load_from_file(device, "volpath_sm/fast_pipeline.slang")
+        if self.config.estimator not in ("sm", "drt"):
+            raise ValueError(f"Unsupported estimator: {self.config.estimator!r} (expected 'sm' or 'drt')")
+        shader_rel = "volpath_sm/fast_pipeline_drt.slang" if self.config.estimator == "drt" else "volpath_sm/fast_pipeline.slang"
+        self._base_module = spy.Module.load_from_file(device, shader_rel)
         self._kernel_cache: dict[Any, dict[str, Any]] = {}
         self._kernel_cache_key: Any = None
         self._active_bundle_fks: dict[str, Any] | None = None
@@ -417,7 +421,12 @@ class FastVolpathTrainer:
             struct_size=16,
             usage=spy.BufferUsage.unordered_access | spy.BufferUsage.shader_resource,
         )
-        nee_cache_n = (self._max_compact_records * max(self.config.quad_probes, 1)) if use_dv else 1
+        if self.config.estimator == "drt":
+            nee_cache_n = self._max_compact_records
+        elif use_dv:
+            nee_cache_n = self._max_compact_records * max(self.config.quad_probes, 1)
+        else:
+            nee_cache_n = 1
         self._probe_nee_cache_buf = dev.create_buffer(
             size=nee_cache_n * 16,
             struct_size=16,
@@ -1079,5 +1088,8 @@ class FastVolpathTrainer:
             "active_segments": int(cnt[1]),
             "raw_segments": int(cnt[0]),
             "max_segments": int(self._max_compact_records),
+            "eager_attempts": int(cnt[2]),
+            "overflow_fallbacks": int(cnt[3]),
+            "overflow_dropped": max(0, int(cnt[0]) - int(self._max_compact_records)),
             "cull_ratio": float(self.cull_ratio),
         }

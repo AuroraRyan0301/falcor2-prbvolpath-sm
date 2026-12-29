@@ -284,6 +284,23 @@ uint append_compact_slot(RWStructuredBuffer<uint> seg_counter, const uint max_re
     return (dst < max_records) ? dst : 0xFFFFFFFFu;
 }
 
+/// Reserve an eager compact-record slot from [0, max_eager) using warp-aggregated atomics.
+/// Leaving `num_lanes` slots reserved guarantees every lane's fallback tail reservoir can
+/// ALWAYS write without ever overflowing `compact_records` (zero dropped segments, unbiased!).
+bool claim_eager_budget(RWStructuredBuffer<uint> seg_counter, const uint max_eager)
+{
+    if (max_eager == 0u)
+        return false;
+    uint lane_offset = WavePrefixCountBits(true);
+    uint warp_count = WaveActiveCountBits(true);
+    uint warp_base = 0u;
+    if (WaveIsFirstLane()) {
+        InterlockedAdd(seg_counter[2], warp_count, warp_base);
+    }
+    warp_base = WaveReadLaneFirst(warp_base);
+    return (warp_base + lane_offset) < max_eager;
+}
+
 // ============================================================================
 // Entry point 0: Clear per-step GPU counters (1 thread, zero host sync).
 // ============================================================================
@@ -298,6 +315,8 @@ public void clear_step_counters(
 {
     seg_counter[0] = 0u;
     seg_counter[1] = 0u;
+    seg_counter[2] = 0u;
+    seg_counter[3] = 0u;
     loss_accum.Store(0u, 0u);
     mcmc_norm.Store(0u, 0u);
 }
@@ -1049,16 +1068,30 @@ public void fused_adjoint_replay_compact(
                 rec._pad0 = 0u;
                 rec._pad1 = 0u;
 
+                uint max_eager = (settings.max_compact_records > settings.num_lanes)
+                    ? (settings.max_compact_records - settings.num_lanes)
+                    : 0u;
+                bool emitted_eager = false;
                 if (!is_tail) {
-                    uint dst = append_compact_slot(seg_counter, settings.max_compact_records);
-                    if (dst != 0xFFFFFFFFu) {
-                        compact_records[dst] = rec;
-                        if (ENABLE_DIFFVAR) {
-                            compact_quad_trans[dst] = float4(qt, 0.0);
-                            compact_quad_scatt[dst] = float4(qs, 0.0);
+                    if (claim_eager_budget(seg_counter, max_eager)) {
+                        uint dst = append_compact_slot(seg_counter, settings.max_compact_records);
+                        if (dst != 0xFFFFFFFFu) {
+                            compact_records[dst] = rec;
+                            if (ENABLE_DIFFVAR) {
+                                compact_quad_trans[dst] = float4(qt, 0.0);
+                                compact_quad_scatt[dst] = float4(qs, 0.0);
+                            }
+                            emitted_eager = true;
+                        }
+                    } else {
+                        uint fb_cnt = WaveActiveCountBits(true);
+                        if (WaveIsFirstLane()) {
+                            uint dummy;
+                            InterlockedAdd(seg_counter[3], fb_cnt, dummy);
                         }
                     }
-                } else {
+                }
+                if (!emitted_eager) {
                     reservoir_weight_sum += seg_w;
                     float sel_prob = (reservoir_weight_sum > 0.0) ? (seg_w / reservoir_weight_sum) : 0.0;
                     if (next_float(alt_sg) <= sel_prob) {

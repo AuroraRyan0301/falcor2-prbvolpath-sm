@@ -215,8 +215,8 @@ def load_benchmark_scene(device, name: str) -> BenchmarkScene:
             init_sigma=0.02,
             init_albedo=0.75,
             max_sigma=1.5,
-            max_depth=12,
-            rr_depth=6,
+            max_depth=64,  # Aligned 1:1 with Mitsuba 3 dust-devil/common.xml & mi_ref GT
+            rr_depth=64,
             clamp_loss=2.0,
             has_albedo_grid=True,
             gt_sigma=gt_sig,
@@ -264,8 +264,8 @@ def load_benchmark_scene(device, name: str) -> BenchmarkScene:
             init_sigma=0.05,
             init_albedo=0.6,
             max_sigma=10.0,
-            max_depth=8,
-            rr_depth=6,
+            max_depth=8,   # Aligned 1:1 with Mitsuba 3 jellyfish/common.xml & mi_ref GT
+            rr_depth=64,
             clamp_loss=2.0,
             has_albedo_grid=True,
             gt_sigma=None,
@@ -291,7 +291,10 @@ def run_baseline(device, bs: BenchmarkScene, budget_s: float) -> dict[str, Any]:
         majorant_cell_factor=8,
     )
     vols = VolumeBundle(device, [vol])
-    integ = PRBVolpathSMIntegrator.quad(device, max_depth=bs.max_depth, rr_depth=bs.rr_depth, gradient_samples_per_segment=4)
+    if bs.max_depth >= 32:
+        integ = PRBVolpathSMIntegrator.linear(device, max_depth=bs.max_depth, rr_depth=bs.rr_depth, gradient_samples_per_segment=4)
+    else:
+        integ = PRBVolpathSMIntegrator.quad(device, max_depth=bs.max_depth, rr_depth=bs.rr_depth, gradient_samples_per_segment=4)
     lr = 0.08 if bs.scale <= 5.0 else 0.02
     opt = GPUVolumeOptimizer(vols, lr=lr, min_value=0.0, max_value=bs.max_sigma, albedo_lr=0.02)
 
@@ -452,11 +455,52 @@ def make_fast10s_config(bs: BenchmarkScene, budget_s: float, variant: str = "fas
             grad_domain_weight=0.025,
             laplace_alpha=0.10,
         )
+    if variant == "fast10s_sm_quad":
+        c = dict(common)
+        c["segment_slots"] = bs.max_depth + 1
+        return Fast10sConfig(
+            **c,
+            estimator="sm",
+            max_compact_records_factor=16,
+            use_permuto_mlp=True,
+            permuto_fraction=0.90,
+            coarse_fraction=0.18,
+            use_progressive_quant=True,
+            use_quant_grads=True,
+            use_diffvar=False,
+            lambda_var=0.0,
+            use_restir=False,
+            use_mcmc=True,
+            mcmc_floor=0.003 if is_env_scene else 0.01,
+            grad_domain_weight=0.025,
+            laplace_alpha=0.10,
+        )
+    if variant == "fast10s_drt":
+        c = dict(common)
+        c["segment_slots"] = 1
+        c["gradient_samples_per_segment"] = 1
+        return Fast10sConfig(
+            **c,
+            estimator="drt",
+            max_compact_records_factor=16,
+            use_permuto_mlp=True,
+            permuto_fraction=0.90,
+            coarse_fraction=0.18,
+            use_progressive_quant=True,
+            use_quant_grads=True,
+            use_diffvar=False,
+            lambda_var=0.0,
+            use_restir=False,
+            use_mcmc=True,
+            mcmc_floor=0.003 if is_env_scene else 0.01,
+            grad_domain_weight=0.025,
+            laplace_alpha=0.10,
+        )
     raise ValueError(variant)
 
 
 def run_fast_variant(device, bs: BenchmarkScene, budget_s: float, variant: str) -> dict[str, Any]:
-    eval_integ = PRBVolpathSMIntegrator.quad(device, max_depth=bs.max_depth, rr_depth=bs.rr_depth)
+    eval_integ = PRBVolpathSMIntegrator.linear(device, max_depth=bs.max_depth, rr_depth=bs.rr_depth)
     cfg = make_fast10s_config(bs, budget_s, variant)
     engine = FastVolpath10s(
         device, bs.scene, bs.train_cams, bs.train_targets,
@@ -476,7 +520,7 @@ def run_fast_variant(device, bs: BenchmarkScene, budget_s: float, variant: str) 
 
 def main() -> None:
     p = argparse.ArgumentParser(description="10-second inverse volume rendering benchmark.")
-    p.add_argument("--mode", default="baseline", choices=["baseline", "ablation", "fast10s"])
+    p.add_argument("--mode", default="baseline", choices=["baseline", "ablation", "fast10s", "estimator"])
     p.add_argument("--scenes", nargs="+", default=["cloud64", "dust_devil"], choices=["cloud64", "cloud128", "dust_devil", "jellyfish"])
     p.add_argument("--budget", type=float, default=10.0)
     p.add_argument("--assert-target", action="store_true")
@@ -493,8 +537,10 @@ def main() -> None:
             variants = ["baseline"]
         elif args.mode == "ablation":
             variants = ["baseline", "fast_pipe", "fast_permuto", "fast10s_full"]
+        elif args.mode == "estimator":
+            variants = ["baseline", "fast10s_drt", "fast10s_full", "fast10s_sm_quad"]
         else:
-            variants = ["fast10s_full"]
+            variants = ["fast10s_sm_quad"]
 
         for var in variants:
             res = run_baseline(device, bs, args.budget) if var == "baseline" else run_fast_variant(device, bs, args.budget, var)
@@ -506,7 +552,7 @@ def main() -> None:
                 f"final={res['final_held_psnr']:5.2f} dB | {curve}",
                 flush=True,
             )
-            if args.assert_target and var == "fast10s_full":
+            if args.assert_target and var in ("fast10s_full", "fast10s_sm_quad"):
                 assert res["final_held_psnr"] >= bs.target_psnr_10s, (
                     f"{sname} missed <=10s PSNR target: got {res['final_held_psnr']:.2f} dB < {bs.target_psnr_10s:.2f} dB"
                 )
